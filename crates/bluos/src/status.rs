@@ -566,9 +566,15 @@ impl Status {
 
     /// A single line for a notification or an MPRIS title.
     pub fn now_playing(&self) -> Option<String> {
-        let title = self.title1.as_deref().filter(|s| !s.is_empty())?;
-        match self.artist.as_deref().or(self.title2.as_deref()) {
-            Some(by) if !by.is_empty() && by != title => Some(format!("{title} — {by}")),
+        let usable = |s: &&str| !s.is_empty();
+        let title = self.title1.as_deref().filter(usable)?;
+        let by = self
+            .artist
+            .as_deref()
+            .filter(usable)
+            .or_else(|| self.title2.as_deref().filter(usable));
+        match by {
+            Some(by) if by != title => Some(format!("{title} — {by}")),
             _ => Some(title.to_owned()),
         }
     }
@@ -974,5 +980,14 @@ mod tests {
         // Past the end — a player can report this briefly at a track change.
         s.secs = Some(200);
         assert_eq!(s.progress(), Some(1.0));
+    }
+
+    #[test]
+    fn empty_artist_falls_back_to_title2() {
+        let s: Status = quick_xml::de::from_str(
+            r#"<status etag="1"><title1>Song</title1><artist></artist><title2>Band</title2></status>"#,
+        )
+        .unwrap();
+        assert_eq!(s.now_playing().as_deref(), Some("Song — Band"));
     }
 }
