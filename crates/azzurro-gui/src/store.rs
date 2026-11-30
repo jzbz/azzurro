@@ -91,6 +91,10 @@ pub struct Store {
     /// whether what they are about to promise will survive the next start —
     /// rather than only the one about reading.
     failed: AtomicBool,
+    /// Whether a blocking flush task is already scheduled or running for this
+    /// store, so bursts of [`Self::sync`] coalesce onto one blocking worker
+    /// instead of queuing redundant tasks on the runtime's blocking pool.
+    scheduled: AtomicBool,
     /// Run by the next [`Self::flush`] once it has carried the body out and
     /// before it touches the disk: the one moment a writer is truly in
     /// flight, which holding the lock on writing does not reach.
@@ -121,6 +125,7 @@ impl Store {
             writing: Mutex::new(()),
             sealed: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            scheduled: AtomicBool::new(false),
             #[cfg(test)]
             between: Mutex::new(None),
         }
@@ -223,12 +228,29 @@ impl Store {
     pub fn sync(&'static self) {
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn_blocking(|| self.flush());
+                if self.scheduled.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                runtime.spawn_blocking(|| self.drain());
             }
             // No runtime to hand it to: a test, or the last moments of a run
             // once the window has closed and nothing is waiting on this
             // thread anyway.
             Err(_) => self.flush(),
+        }
+    }
+
+    /// Flush staged bodies until none remain (or the store is sealed/failed),
+    /// releasing `scheduled` with a re-check so a concurrent `stage` + `sync`
+    /// cannot lose a wakeup.
+    fn drain(&self) {
+        loop {
+            self.flush();
+            self.scheduled.store(false, Ordering::Release);
+            let needs_more = !self.sealed() && self.pending.lock().unwrap().is_some();
+            if !needs_more || self.scheduled.swap(true, Ordering::AcqRel) {
+                return;
+            }
         }
     }
 
@@ -717,6 +739,64 @@ mod tests {
             std::fs::read_to_string(dir.file()).unwrap(),
             "written again\n"
         );
+    }
+
+    #[test]
+    fn rapid_syncs_coalesce_to_one_blocking_worker() {
+        let dir = Dir::new("coalesce");
+        let store: &'static Store = Box::leak(Box::new(dir.store(Durability::Rename)));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(2)
+            .build()
+            .unwrap();
+
+        // Hold `writing` on a dedicated OS thread to simulate an in-progress
+        // slow disk flush without holding a std::sync::MutexGuard across an
+        // async await point.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = store.writing.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        rt.block_on(async {
+            for i in 0..10 {
+                store.save(format!("v{i}\n"));
+            }
+            store.save("final\n".to_owned());
+            // Yield so scheduled blocking tasks start and contend on `writing`.
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+            // With coalescing, at most one blocking thread is occupied by this
+            // store, leaving the second pool thread free for unrelated work.
+            let answer = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                tokio::task::spawn_blocking(|| 42u32),
+            )
+            .await
+            .expect("rapid Store::save calls must not starve unrelated spawn_blocking tasks")
+            .unwrap();
+            assert_eq!(answer, 42);
+
+            let _ = release_tx.send(());
+            // Wait for the coalesced worker to write the newest staged body.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if std::fs::read_to_string(dir.file()).ok().as_deref() == Some("final\n") {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "final staged body was not flushed after releasing writer lock"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        holder.join().unwrap();
     }
 
     impl Store {
