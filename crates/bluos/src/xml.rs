@@ -54,14 +54,56 @@ pub(crate) fn attributes(e: &BytesStart<'_>) -> BTreeMap<String, String> {
                 return None;
             }
             // These documents all declare XML 1.0, and quick-xml wants to be
-            // told which rules to normalize entities under.
-            let value = attr
-                .normalized_value(XmlVersion::Explicit1_0)
-                .ok()?
-                .into_owned();
+            // told which rules to normalize entities under. Fall back to a
+            // lenient pass when a player emits an unescaped `&` or unknown HTML
+            // entity in an attribute so the whole attribute is not dropped.
+            let value = match attr.normalized_value(XmlVersion::Explicit1_0) {
+                Ok(v) => v.into_owned(),
+                Err(_) => lenient_attribute_value(attr.value.as_ref()),
+            };
             Some((key, value))
         })
         .collect()
+}
+
+/// Normalize XML 1.0 attribute whitespace and resolve standard/numeric entities
+/// while keeping unescaped `&` and unknown `&name;` references verbatim,
+/// matching [`entity`].
+fn lenient_attribute_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(after_crlf) = rest.strip_prefix("\r\n") {
+            out.push(' ');
+            rest = after_crlf;
+            continue;
+        }
+        let mut chars = rest.chars();
+        let Some(c) = chars.next() else {
+            break;
+        };
+        rest = chars.as_str();
+        match c {
+            '\r' | '\n' | '\t' => out.push(' '),
+            '&' => {
+                if let Some(semi) = rest.find(';') {
+                    let candidate = &rest[..semi];
+                    if !candidate.is_empty()
+                        && !candidate
+                            .chars()
+                            .any(|ch| ch.is_whitespace() || ch == '&' || ch == '<')
+                    {
+                        out.push_str(&entity(candidate));
+                        rest = &rest[semi + 1..];
+                        continue;
+                    }
+                }
+                out.push('&');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// The text an entity reference stands for.
@@ -140,6 +182,17 @@ mod tests {
         assert_eq!(
             attributes(&e).get("URI").map(String::as_str),
             Some("/Play?a=1&b=2")
+        );
+    }
+
+    #[test]
+    fn unescaped_ampersand_and_unknown_entity_do_not_drop_attribute() {
+        let e = element(r#"item title="Rock & Roll" subTitle="A&nbsp;B &amp; &#38;""#);
+        let attrs = attributes(&e);
+        assert_eq!(attrs.get("title").map(String::as_str), Some("Rock & Roll"));
+        assert_eq!(
+            attrs.get("subTitle").map(String::as_str),
+            Some("A&nbsp;B & &")
         );
     }
 
