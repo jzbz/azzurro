@@ -10725,11 +10725,24 @@ async fn ask_about_firmware(
         return direct.map(|ready| (client, None, ready));
     };
 
-    // Only a leader is worth trying, and only one this app can still reach.
+    // Only a leader that confirms this player in its own slave list is worth
+    // trying, and only one this app can still reach. Without reciprocal
+    // confirmation, an unverified `<master>` claim could proxy `/upgrade`
+    // requests onto an unrelated tracked player.
     let leader = backend
         .with_entry(id, |entry| entry.sync.as_ref().and_then(|s| s.master_id()))
         .flatten()
-        .and_then(|master| backend.with_entry(master, |e| e.client.clone()));
+        .filter(|&master| master != id)
+        .and_then(|master| {
+            backend.with_entry(master, |e| {
+                let confirmed = e
+                    .sync
+                    .as_ref()
+                    .is_some_and(|s| s.slave_ids().any(|slave| slave == id));
+                confirmed.then(|| e.client.clone())
+            })
+        })
+        .flatten();
 
     let Some(leader) = leader else { return Err(e) };
 
@@ -32525,6 +32538,77 @@ mod selection_tests {
                 .unwrap_or(false),
             "a mismatched generation must not clear an active upgrade"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ask_about_firmware_requires_reciprocal_master_confirmation() {
+        let (backend, follower, leader) = two_players().await;
+        follower.forget("/upgrade");
+        leader.serve(
+            "/upgrade",
+            r#"<upgrade available="1" version="4.20.0" inProgress="0"/>"#,
+        );
+
+        follower.serve(
+            "/SyncStatus",
+            format!(
+                r#"<SyncStatus etag="1" id="{}" name="Follower" model="X"><master port="{}">{}</master></SyncStatus>"#,
+                follower.id(),
+                leader.id().port,
+                leader.id().host
+            ),
+        );
+        let follower_sync = backend
+            .with_entry(follower.id(), |e| e.client.clone())
+            .unwrap()
+            .sync_status()
+            .await
+            .unwrap();
+        backend
+            .registry
+            .lock()
+            .unwrap()
+            .get_mut(&follower.id())
+            .unwrap()
+            .sync = Some(follower_sync);
+
+        // Without reciprocal <slave> on the claimed leader, /upgrade is not proxied.
+        assert!(ask_about_firmware(&backend, follower.id()).await.is_err());
+        assert!(
+            !leader.asked_for("/upgrade"),
+            "unreciprocated <master> must not proxy /upgrade: {:?}",
+            leader.asked()
+        );
+
+        // Once the leader's own /SyncStatus lists the follower as a slave, it proxies.
+        leader.serve(
+            "/SyncStatus",
+            format!(
+                r#"<SyncStatus etag="1" id="{}" name="Leader" model="X"><slave id="{}" port="{}"/></SyncStatus>"#,
+                leader.id(),
+                follower.id().host,
+                follower.id().port
+            ),
+        );
+        let leader_sync = backend
+            .with_entry(leader.id(), |e| e.client.clone())
+            .unwrap()
+            .sync_status()
+            .await
+            .unwrap();
+        backend
+            .registry
+            .lock()
+            .unwrap()
+            .get_mut(&leader.id())
+            .unwrap()
+            .sync = Some(leader_sync);
+
+        let (_, member, ready) = ask_about_firmware(&backend, follower.id())
+            .await
+            .expect("reciprocated leader proxies upgrade check");
+        assert_eq!(member, Some(follower.id()));
+        assert!(ready.available);
     }
 
     /// Flattening a large settings page where every row carries `dependsOn`
