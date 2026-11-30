@@ -12548,7 +12548,11 @@ async fn load_browse_thumbnails(backend: Backend, id: DeviceId, era: u64) {
 ///
 /// Failure is silence: a row with no art draws the speaker glyph it always
 /// drew, which is a complete state rather than a gap.
-async fn load_card_cover(backend: Backend, id: DeviceId) {
+async fn load_card_cover(
+    backend: Backend,
+    id: DeviceId,
+    #[cfg(target_os = "linux")] mpris: Option<Arc<mpris::Bridge>>,
+) {
     let wanted = backend.with_entry(id, |e| e.cover_url.clone()).flatten();
 
     // The small tier, not one of its own. The row draws this at 40px and asked
@@ -12572,6 +12576,7 @@ async fn load_card_cover(backend: Backend, id: DeviceId) {
         return;
     }
 
+    let has_pixels = pixels.is_some();
     let changed = {
         let mut registry = backend.registry.lock().unwrap();
         match registry.get_mut(&id) {
@@ -12597,6 +12602,17 @@ async fn load_card_cover(backend: Backend, id: DeviceId) {
     // left the sidebar a track behind on every one of them.
     if changed {
         backend.publish();
+    }
+
+    // Now that the cover is decoded and cached on disk, republish MPRIS so
+    // `mpris:artUrl` picks up the local `file://` URI without ever exporting
+    // uncached HTTP(S) URLs to the desktop shell.
+    #[cfg(target_os = "linux")]
+    if has_pixels
+        && let Some(bridge) = mpris
+        && let Some(status) = backend.with_entry(id, |e| e.status.clone()).flatten()
+    {
+        bridge.publish(&status).await;
     }
 }
 
@@ -13621,7 +13637,7 @@ async fn follow_entry(
     // in the desktop's media controls forever, claiming to be a player nobody
     // can reach. The bus name is claimed on the first real status instead.
     #[cfg(target_os = "linux")]
-    let mut mpris: Option<mpris::Bridge> = None;
+    let mut mpris: Option<Arc<mpris::Bridge>> = None;
     // Set once the machine has said it has no session bus, which no later
     // status will change. Without it the export was attempted again on every
     // status — a connection and a warning a second, for as long as the app
@@ -13745,6 +13761,27 @@ async fn follow_entry(
                     );
                 }
 
+                #[cfg(target_os = "linux")]
+                if mpris.is_none() && !no_bus {
+                    let name = backend
+                        .with_entry(id, |e| e.view.name.to_string())
+                        .unwrap_or_else(|| name.clone());
+                    match mpris::Bridge::attach(
+                        mpris_index,
+                        id,
+                        name,
+                        backend.registry.clone(),
+                        backend.commands.clone(),
+                        backend.artwork.clone(),
+                    )
+                    .await
+                    {
+                        mpris::Attach::Exported(bridge) => mpris = Some(Arc::from(bridge)),
+                        mpris::Attach::NoBus => no_bus = true,
+                        mpris::Attach::Failed => {}
+                    }
+                }
+
                 // Resolved here rather than at draw time: the path is relative
                 // to *this* player unless the service handed back an absolute
                 // URL, and only the client knows which.
@@ -13765,7 +13802,13 @@ async fn follow_entry(
                     // looking at as much as for the one they are.
                     FollowTasks::replace(
                         &mut tasks.card_cover,
-                        tokio::spawn(load_card_cover(backend.clone(), id)).abort_handle(),
+                        tokio::spawn(load_card_cover(
+                            backend.clone(),
+                            id,
+                            #[cfg(target_os = "linux")]
+                            mpris.clone(),
+                        ))
+                        .abort_handle(),
                     );
 
                     if backend.is_selected(id) {
@@ -13832,29 +13875,8 @@ async fn follow_entry(
                 }
 
                 #[cfg(target_os = "linux")]
-                {
-                    if mpris.is_none() && !no_bus {
-                        let name = backend
-                            .with_entry(id, |e| e.view.name.to_string())
-                            .unwrap_or_else(|| name.clone());
-                        match mpris::Bridge::attach(
-                            mpris_index,
-                            id,
-                            name,
-                            backend.registry.clone(),
-                            backend.commands.clone(),
-                            backend.artwork.clone(),
-                        )
-                        .await
-                        {
-                            mpris::Attach::Exported(bridge) => mpris = Some(*bridge),
-                            mpris::Attach::NoBus => no_bus = true,
-                            mpris::Attach::Failed => {}
-                        }
-                    }
-                    if let Some(bridge) = &mpris {
-                        bridge.publish(&status).await;
-                    }
+                if let Some(bridge) = &mpris {
+                    bridge.publish(&status).await;
                 }
             }
             Err(e) => {

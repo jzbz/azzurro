@@ -535,17 +535,15 @@ impl Exported {
 
     /// The same answer for a D-Bus caller, without the runtime `art_url` needs.
     ///
-    /// Property reads arrive on zbus's own executor thread, and the disk check
-    /// there panicked the thread and left the caller waiting — which in a
-    /// release build, where a panic aborts, would have taken the app with it.
-    /// So this reuses what `publish` last worked out for the same cover, and
-    /// for a cover it has not seen yet it offers the URL only where the
-    /// address rule would, which needs no disk.
+    /// Property reads arrive on zbus's own executor thread, where asking for
+    /// the tokio runtime would panic. Reuse what `publish` last resolved to a
+    /// cached `file://` URI for this cover, and omit `mpris:artUrl` rather than
+    /// exporting an uncached HTTP(S) URL outside Azzurro's SSRF guards.
     fn remembered_art(&self, status: &Status) -> Option<String> {
         let url = self.player_art(status)?;
         match &*self.art.lock().unwrap() {
             Some((seen, offered)) if *seen == url => offered.clone(),
-            _ => self.artwork.offered(&url),
+            _ => None,
         }
     }
 

@@ -1092,16 +1092,13 @@ impl Artwork {
     /// The cover for `url` as the desktop should be told of it, if at all.
     ///
     /// MPRIS hands `mpris:artUrl` to the shell, which fetches it itself — with
-    /// none of the checks this module makes, and without the redirect policy
-    /// on this module's client. So the copy already on disk is preferred: a
-    /// `file://` URL costs the shell no request and gives a player nothing to
-    /// aim. Failing that, the URL is offered only where this app would fetch it
-    /// too, and a cover this app would refuse is not exported at all.
+    /// none of the DNS or redirect checks this module makes. So only a cover
+    /// already decoded and cached on disk is exported, as a `file://` URI; an
+    /// uncached HTTP(S) URL is never handed off to the shell.
     ///
     /// Only from inside the tokio runtime: the disk is read on its blocking
     /// pool. The D-Bus methods run on zbus's own executor thread, where there
-    /// is no runtime and asking for one panics — so they use
-    /// [`Self::offered`] instead.
+    /// is no runtime, so they read what the last publish resolved.
     ///
     /// Compiled on Linux and under test only. MPRIS is the one thing that hands
     /// a URL to a desktop and it is Linux-only, so elsewhere this is a method
@@ -1110,35 +1107,30 @@ impl Artwork {
     /// it.
     #[cfg(any(target_os = "linux", test))]
     pub async fn for_desktop(&self, url: &str) -> Option<String> {
-        if let Some(dir) = &self.disk {
-            let path = dir.join(file_name(url));
-            let found = tokio::task::spawn_blocking(move || {
-                // The first bytes, not just the name: a reply written before
-                // the image check existed is still an XML error document, and
-                // pointing the shell at that would lose it a URL that works.
-                use std::io::Read;
-                let mut head = [0u8; 12];
-                let read = std::fs::File::open(&path)
-                    .and_then(|mut f| f.read(&mut head))
-                    .ok()?;
-                looks_like_an_image(&head[..read]).then_some(path)
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(url) = found.and_then(|path| reqwest::Url::from_file_path(path).ok()) {
-                return Some(url.to_string());
-            }
-        }
-        self.offered(url)
+        let dir = self.disk.as_ref()?;
+        let path = dir.join(file_name(url));
+        let found = tokio::task::spawn_blocking(move || {
+            // The first bytes, not just the name: a reply written before
+            // the image check existed is still an XML error document, and
+            // pointing the shell at that would hand the shell rubbish.
+            use std::io::Read;
+            let mut head = [0u8; 12];
+            let read = std::fs::File::open(&path)
+                .and_then(|mut f| f.read(&mut head))
+                .ok()?;
+            looks_like_an_image(&head[..read]).then_some(path)
+        })
+        .await
+        .ok()
+        .flatten();
+        found
+            .and_then(|path| reqwest::Url::from_file_path(path).ok())
+            .map(|url| url.to_string())
     }
 
-    /// The URL itself, if this app would fetch it — the half of
-    /// [`Self::for_desktop`] that needs no disk and no runtime.
-    ///
-    /// Linux and test only, for the reason above: its only caller is the MPRIS
-    /// bridge.
-    #[cfg(any(target_os = "linux", test))]
+    /// Whether `url` is allowed to be fetched by this module, returned as
+    /// `Some(url)` for tests checking the player-adoption allow-list.
+    #[cfg(test)]
     pub fn offered(&self, url: &str) -> Option<String> {
         self.may_fetch(url).then(|| url.to_owned())
     }
@@ -1245,7 +1237,7 @@ impl Artwork {
             match out {
                 Some(decoded) => {
                     if let Some(raw) = raw {
-                        self.cache_on_disk(url, raw);
+                        self.cache_on_disk(url, raw).await;
                     }
                     break decoded;
                 }
@@ -1452,7 +1444,7 @@ impl Artwork {
     /// Called only after `decode()` succeeds so corrupt, unsupported, or
     /// crash-inducing payloads cannot be persisted onto disk and replayed on
     /// every future startup.
-    fn cache_on_disk(&self, url: &str, bytes: Arc<Vec<u8>>) {
+    async fn cache_on_disk(&self, url: &str, bytes: Arc<Vec<u8>>) {
         let Some(dir) = &self.disk else { return };
         let path = dir.join(file_name(url));
         // Every so often, check the directory has not run away. Counted
@@ -1466,31 +1458,28 @@ impl Artwork {
             .then(|| self.disk.clone())
             .flatten();
 
-        tokio::spawn(async move {
-            let written = tokio::task::spawn_blocking(move || {
-                // Written beside the target and renamed onto it. A rename
-                // within one filesystem is atomic, so a reader sees either
-                // the old file or the whole new one — where writing in
-                // place could leave a truncated file that every later read
-                // accepts, since the read only checks the file is not
-                // empty. `panic = "abort"` makes dying mid-write an
-                // ordinary event rather than an exotic one.
-                let temp = temp_name(&path);
-                let out = std::fs::write(&temp, &*bytes)
-                    .and_then(|()| std::fs::rename(&temp, &path))
-                    .inspect_err(|_| {
-                        let _ = std::fs::remove_file(&temp);
-                    });
-                if let Some(dir) = sweep {
-                    prune(&dir);
-                }
-                out
-            })
-            .await;
-            if let Ok(Err(e)) = written {
-                tracing::debug!("could not cache artwork: {e}");
-            }
-        });
+        let written = tokio::task::spawn_blocking(move || {
+            // Written beside the target and renamed onto it. A rename
+            // within one filesystem is atomic, so a reader sees either
+            // the old file or the whole new one — where writing in
+            // place could leave a truncated file that every later read
+            // accepts, since the read only checks the file is not
+            // empty. `panic = "abort"` makes dying mid-write an
+            // ordinary event rather than an exotic one.
+            let temp = temp_name(&path);
+            std::fs::write(&temp, &*bytes)
+                .and_then(|()| std::fs::rename(&temp, &path))
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&temp);
+                })
+        })
+        .await;
+        if let Ok(Err(e)) = written {
+            tracing::debug!("could not cache artwork: {e}");
+        }
+        if let Some(dir) = sweep {
+            tokio::task::spawn_blocking(move || prune(&dir));
+        }
     }
 }
 
@@ -2035,19 +2024,19 @@ mod tests {
         );
         assert_eq!(art.for_desktop("file:///etc/passwd").await, None);
 
-        // A CDN's cover is passed on as it is.
+        // Uncached URLs (CDN or adopted player) are never exported over D-Bus:
+        // the desktop shell fetches URLs without Azzurro's DNS/redirect guards.
         let cdn = "https://cdn.example.com/cover.jpg";
-        assert_eq!(art.for_desktop(cdn).await.as_deref(), Some(cdn));
+        assert_eq!(art.for_desktop(cdn).await, None);
 
-        // Once adopted, the player's own URL is what this would fetch.
         art.remember_player("192.168.1.155".parse().expect("an address"));
-        assert_eq!(art.for_desktop(own).await.as_deref(), Some(own));
+        assert_eq!(art.for_desktop(own).await, None);
 
         // A reply that is not an image is not a cover, even on disk.
         std::fs::write(dir.join(file_name(own)), b"<error/>").expect("writes");
-        assert_eq!(art.for_desktop(own).await.as_deref(), Some(own));
+        assert_eq!(art.for_desktop(own).await, None);
 
-        // And a real one on disk is preferred to any request at all.
+        // Once a valid image is cached on disk, export its file:// URI.
         std::fs::write(dir.join(file_name(own)), png_of(4, 4)).expect("writes");
         let exported = art.for_desktop(own).await.expect("cached");
         assert!(exported.starts_with("file:///"), "{exported}");
