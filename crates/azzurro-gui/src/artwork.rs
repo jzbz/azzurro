@@ -352,18 +352,35 @@ fn literal_address(host: &str) -> Option<std::net::IpAddr> {
 fn is_private(addr: std::net::IpAddr) -> bool {
     match addr {
         std::net::IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
+            let [a, b, c, _] = v4.octets();
             v4.is_private()
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_documentation()
+                || v4.is_multicast()
+                || a == 0
                 || (a == 100 && (b & 0xc0) == 64)
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b & 0xfe) == 18)
+                || a >= 240
         }
         // `is_unique_local` and `is_unicast_link_local` are still unstable, so
-        // the prefixes are written out: fc00::/7 and fe80::/10.
+        // the RFC 6890 non-global prefixes are written out directly.
         std::net::IpAddr::V6(v6) => {
             let seg = v6.segments();
-            (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80
+            v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfec0
+                || (seg[0] == 0x0064
+                    && seg[1] == 0xff9b
+                    && seg[2] == 0
+                    && seg[3] == 0
+                    && seg[4] == 0
+                    && seg[5] == 0)
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
         }
     }
 }
@@ -1815,6 +1832,33 @@ mod tests {
             &players,
             &url("file://192.168.1.155/etc/passwd")
         ));
+    }
+
+    #[test]
+    fn non_global_rfc6890_ranges_are_rejected_as_public_addresses() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        for addr in [
+            "0.0.0.1",
+            "0.255.255.255",
+            "192.0.0.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "224.0.0.1",
+            "240.0.0.1",
+            "64:ff9b::192.168.1.1",
+            "64:ff9b:1::1",
+            "100::1",
+            "2001:db8::1",
+            "fec0::1",
+            "ff02::1",
+        ] {
+            assert!(
+                !is_public_address(ip(addr)),
+                "{addr} must not be treated as a public address"
+            );
+        }
+        assert!(is_public_address(ip("2606:4700:4700::1111")));
+        assert!(is_public_address(ip("1.1.1.1")));
     }
 
     /// The decoded cache is bounded by pixels and keyed by URL, so a URL past
