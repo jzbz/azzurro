@@ -411,25 +411,51 @@ pub fn is_local(address: IpAddr) -> bool {
         return false;
     }
     let address = u32::from(address);
-
-    if_addrs::get_if_addrs()
+    let interfaces: Vec<(u32, u32)> = if_addrs::get_if_addrs()
         .into_iter()
         .flatten()
         .filter(|iface| !iface.is_loopback())
-        .any(|iface| match iface.addr {
-            if_addrs::IfAddr::V4(v4) => on_subnet(u32::from(v4.ip), u32::from(v4.netmask), address),
-            if_addrs::IfAddr::V6(_) => false,
+        .filter_map(|iface| match iface.addr {
+            if_addrs::IfAddr::V4(v4) => Some((u32::from(v4.ip), u32::from(v4.netmask))),
+            if_addrs::IfAddr::V6(_) => None,
         })
+        .collect();
+
+    is_local_on(&interfaces, address)
 }
 
-/// Whether `candidate` is on the subnet of an interface at `ip` with `mask`.
+/// Whether `candidate` is another host on one of `interfaces` (never one of
+/// this machine's own addresses).
+fn is_local_on(interfaces: &[(u32, u32)], candidate: u32) -> bool {
+    if interfaces.iter().any(|&(ip, _)| ip == candidate) {
+        return false;
+    }
+    interfaces
+        .iter()
+        .any(|&(ip, mask)| on_subnet(ip, mask, candidate))
+}
+
+/// Whether `candidate` is another host on the subnet of an interface at `ip`
+/// with `mask`.
 ///
-/// A /32 — a point-to-point or VPN interface — matches only itself, which is
-/// the right answer rather than a special case. A /0 is the special case: it
-/// would match every address there is, which is not what "attached" means, so
-/// an interface reporting one counts for nothing.
+/// A `/0` matches nothing, a `/32` has no other host on the link, the
+/// interface's own IP is this machine, and for prefix lengths shorter than `/31`
+/// the subnet network and directed-broadcast addresses are not player hosts.
 fn on_subnet(ip: u32, mask: u32, candidate: u32) -> bool {
-    mask != 0 && (ip & mask) == (candidate & mask)
+    if mask == 0 || mask == u32::MAX || candidate == ip {
+        return false;
+    }
+    let network = ip & mask;
+    if (candidate & mask) != network {
+        return false;
+    }
+    if mask < 0xFFFF_FFFE {
+        let broadcast = network | !mask;
+        if candidate == network || candidate == broadcast {
+            return false;
+        }
+    }
+    true
 }
 
 /// The broadcast address of every usable IPv4 interface.
@@ -602,15 +628,36 @@ mod tests {
         let ip = u32::from(Ipv4Addr::new(192, 168, 1, 5));
         let at = |a: [u8; 4]| u32::from(Ipv4Addr::from(a));
         let class_c = u32::from(Ipv4Addr::new(255, 255, 255, 0));
+        let slash_31 = u32::from(Ipv4Addr::new(255, 255, 255, 254));
         assert!(on_subnet(ip, class_c, at([192, 168, 1, 155])));
         assert!(!on_subnet(ip, class_c, at([192, 168, 2, 155])));
-        assert!(on_subnet(ip, u32::MAX, ip), "a /32 matches itself");
+        assert!(!on_subnet(ip, class_c, ip), "own interface IP is rejected");
+        assert!(
+            !on_subnet(ip, class_c, at([192, 168, 1, 0])),
+            "subnet network address is rejected"
+        );
+        assert!(
+            !on_subnet(ip, class_c, at([192, 168, 1, 255])),
+            "directed broadcast address is rejected"
+        );
+        assert!(!on_subnet(ip, u32::MAX, ip), "a /32 has no other host");
         assert!(!on_subnet(ip, u32::MAX, at([192, 168, 1, 155])));
+        assert!(
+            on_subnet(at([10, 0, 0, 0]), slash_31, at([10, 0, 0, 1])),
+            "a /31 allows its peer"
+        );
         assert!(
             !on_subnet(ip, 0, at([169, 254, 169, 254])),
             "a /0 matches nothing"
         );
         assert!(!on_subnet(ip, 0, ip));
+
+        // Even when another interface shares the subnet, any IP assigned to
+        // this host is still rejected.
+        let ifaces = [(ip, class_c), (at([192, 168, 1, 9]), class_c)];
+        assert!(!is_local_on(&ifaces, ip));
+        assert!(!is_local_on(&ifaces, at([192, 168, 1, 9])));
+        assert!(is_local_on(&ifaces, at([192, 168, 1, 155])));
     }
 
     #[test]
