@@ -7728,7 +7728,8 @@ impl Backend {
                     Some((title.clone(), facts.clone())),
                     offer.is_some() && *offer == selected,
                 ),
-                _ => (None, false),
+                Pane::Help => (None, false),
+                _ => return,
             }
         };
 
@@ -32257,6 +32258,30 @@ mod selection_tests {
             elapsed < Duration::from_millis(150),
             "walk_settings on {} rows took {elapsed:?} (quadratic dependsOn scan)",
             COUNT + 1
+        );
+    }
+
+    /// `publish_help` must be a no-op when neither `Pane::Help` nor
+    /// `Pane::HelpDetail` is active, rather than clobbering `sent_settings`
+    /// with the Help menu.
+    #[test]
+    fn publish_help_does_nothing_when_another_pane_is_active() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::new();
+        let (backend, _rx) = backend(&http);
+
+        // Default pane is `Pane::Browse` and nothing has been sent to the
+        // settings model yet.
+        assert!(matches!(
+            backend.browsing.lock().unwrap().pane,
+            Pane::Browse
+        ));
+        let before = backend.sent_settings.load(Ordering::Relaxed);
+        backend.publish_help();
+        assert_eq!(
+            backend.sent_settings.load(Ordering::Relaxed),
+            before,
+            "publish_help must not publish the Help menu while Pane::Browse is active"
         );
     }
 }
