@@ -240,9 +240,9 @@ async fn discover(seconds: u64) -> Result<()> {
         let id = DeviceId::new(announce.address, player.port());
         println!(
             "{id}\t{}\t{}\t{}",
-            player.get("name").unwrap_or("?"),
-            player.get("model").unwrap_or("?"),
-            player.get("version").unwrap_or("?"),
+            clean(player.get("name").unwrap_or("?")),
+            clean(player.get("model").unwrap_or("?")),
+            clean(player.get("version").unwrap_or("?")),
         );
     }
     Ok(())
@@ -250,20 +250,24 @@ async fn discover(seconds: u64) -> Result<()> {
 
 async fn info(device: DeviceId) -> Result<()> {
     let s = client(device)?.sync_status().await?;
-    println!("name      {}", s.name);
-    println!("model     {} ({})", s.display_model(), s.model);
+    println!("name      {}", clean(&s.name));
+    println!(
+        "model     {} ({})",
+        clean(s.display_model()),
+        clean(&s.model)
+    );
     if let Some(brand) = &s.brand {
-        println!("brand     {brand}");
+        println!("brand     {}", clean(brand));
     }
     if let Some(version) = &s.version {
-        println!("firmware  {version}");
+        println!("firmware  {}", clean(version));
     }
     if let Some(volume) = s.volume {
         println!("volume    {volume}");
     }
     println!("grouped   {}", if s.is_grouped() { "yes" } else { "no" });
     if let Some(zones) = &s.zone_options {
-        let positions: Vec<&str> = zones.options.iter().map(|o| o.position.as_str()).collect();
+        let positions: Vec<String> = zones.options.iter().map(|o| clean(&o.position)).collect();
         println!("zones     {}", positions.join(", "));
     }
     Ok(())
@@ -287,12 +291,12 @@ async fn watch(device: DeviceId, poll: u64) -> Result<()> {
 }
 
 fn print_status(s: &bluos::Status) {
-    println!("state     {}", s.state.as_deref().unwrap_or("?"));
+    println!("state     {}", clean(s.state.as_deref().unwrap_or("?")));
     if let Some(now) = s.now_playing() {
-        println!("playing   {now}");
+        println!("playing   {}", clean(&now));
     }
     if let Some(service) = &s.service {
-        println!("service   {service}");
+        println!("service   {}", clean(service));
     }
     if let Some(volume) = s.volume {
         println!(
@@ -304,23 +308,23 @@ fn print_status(s: &bluos::Status) {
         println!("position  {secs}s / {total:.0}s");
     }
     if let Some(art) = s.artwork() {
-        println!("artwork   {art}");
+        println!("artwork   {}", clean(art));
     }
     println!(
         "can       {}{}",
         if s.can_go_back() { "back " } else { "" },
         if s.can_skip() { "skip" } else { "" }
     );
-    println!("etag      {}", s.etag);
+    println!("etag      {}", clean(&s.etag));
 }
 
 async fn settings(device: DeviceId, page: Option<String>) -> Result<()> {
     use bluos::settings::{Entry, Kind};
 
     let page = client(device)?.settings(page.as_deref()).await?;
-    println!("served from {}", page.base);
+    println!("served from {}", clean(&page.base));
     if let Some(id) = &page.page_id {
-        println!("page      {id}");
+        println!("page      {}", clean(id));
     }
     println!();
 
@@ -335,9 +339,9 @@ async fn settings(device: DeviceId, page: Option<String>) -> Result<()> {
                 Entry::Group(group) => {
                     println!(
                         "{pad}[{}]{}",
-                        group.display_name.as_deref().unwrap_or(&group.id),
+                        clean(group.display_name.as_deref().unwrap_or(&group.id)),
                         if group.is_page_link() {
-                            format!("  -> settings {}", group.id)
+                            format!("  -> settings {}", clean(&group.id))
                         } else {
                             String::new()
                         }
@@ -352,33 +356,38 @@ async fn settings(device: DeviceId, page: Option<String>) -> Result<()> {
                         Kind::Button => "(press)".to_owned(),
                         _ => setting
                             .value
-                            .clone()
-                            .map(|v| format!("= {v}"))
+                            .as_deref()
+                            .map(|v| format!("= {}", clean(v)))
                             .unwrap_or_default(),
                     };
                     let bounds = setting
                         .range
                         .as_ref()
                         .map(|r| {
-                            format!("  {}..{}{}", r.min, r.max, r.units.as_deref().unwrap_or(""))
+                            format!(
+                                "  {}..{}{}",
+                                r.min,
+                                r.max,
+                                clean(r.units.as_deref().unwrap_or(""))
+                            )
                         })
                         .unwrap_or_default();
                     let gated = if availability.is_available(setting) {
                         String::new()
                     } else {
                         let (name, value) = setting.depends_on.clone().unwrap_or_default();
-                        format!("  (needs {name}={value})")
+                        format!("  (needs {}={})", clean(&name), clean(&value))
                     };
                     println!(
                         "{pad}{:<28} {:<12}{}{}{}",
-                        setting.label(),
+                        clean(setting.label()),
                         state,
                         bounds,
                         gated,
                         setting
                             .webview
                             .as_deref()
-                            .map(|u| format!("  (web page {u})"))
+                            .map(|u| format!("  (web page {})", clean(u)))
                             .unwrap_or_default(),
                     );
                 }
@@ -396,11 +405,11 @@ async fn screens(device: DeviceId) -> Result<()> {
     for item in &config.items {
         println!(
             "{:<22} {}{}",
-            item.id,
-            item.uri,
+            clean(&item.id),
+            clean(&item.uri),
             item.result_type
                 .as_deref()
-                .map(|t| format!("  [{t}]"))
+                .map(|t| format!("  [{}]", clean(t)))
                 .unwrap_or_default()
         );
     }
@@ -425,17 +434,17 @@ async fn browse(device: DeviceId, path: Option<String>) -> Result<()> {
     let screen = client.screen(&path).await?;
     let status = client.status().await.ok();
 
-    println!("{}", screen.heading().unwrap_or("(untitled)"));
+    println!("{}", clean(screen.heading().unwrap_or("(untitled)")));
     if let Some(service) = &screen.service {
-        println!("service: {service}");
+        println!("service: {}", clean(service));
     }
     for (key, value) in &screen.refresh_on {
-        println!("redraw when {key} = {value}");
+        println!("redraw when {} = {}", clean(key), clean(value));
     }
     for menu in &screen.menu_actions {
         println!(
             "menu: {} -> {}",
-            menu.text.as_deref().or(menu.kind.as_deref()).unwrap_or("?"),
+            clean(menu.text.as_deref().or(menu.kind.as_deref()).unwrap_or("?")),
             target(menu.action.as_ref())
         );
     }
@@ -444,7 +453,7 @@ async fn browse(device: DeviceId, path: Option<String>) -> Result<()> {
         println!();
         println!(
             "[{}{}]",
-            section.title.as_deref().unwrap_or("—"),
+            clean(section.title.as_deref().unwrap_or("—")),
             match section.kind {
                 bluos::screen::SectionKind::Row => " (row)",
                 bluos::screen::SectionKind::SelectorMenu => " (picker)",
@@ -473,11 +482,13 @@ fn target(action: Option<&bluos::Action>) -> String {
     let Some(action) = action else {
         return String::new();
     };
-    let where_to = action
-        .uri
-        .as_deref()
-        .or(action.href.as_deref())
-        .unwrap_or("");
+    let where_to = clean(
+        action
+            .uri
+            .as_deref()
+            .or(action.href.as_deref())
+            .unwrap_or(""),
+    );
 
     match action.kind {
         Browse | ContextBrowse => format!("-> {where_to}"),
@@ -511,7 +522,7 @@ async fn queue(device: DeviceId, limit: Option<u32>) -> Result<()> {
     if cursor.is_some() && !live {
         println!(
             "(playing {}, not the queue \u{2014} \u{25c7} marks where it would resume)",
-            status.service.as_deref().unwrap_or("something else")
+            clean(status.service.as_deref().unwrap_or("something else"))
         );
     }
 
@@ -527,7 +538,7 @@ async fn queue(device: DeviceId, limit: Option<u32>) -> Result<()> {
             truncate(song.title.as_deref().unwrap_or("—"), 44),
             truncate(song.artist.as_deref().unwrap_or(""), 26),
             song.duration().unwrap_or_default(),
-            song.quality.as_deref().unwrap_or(""),
+            clean(song.quality.as_deref().unwrap_or("")),
         );
     }
 
@@ -550,12 +561,40 @@ fn not_shown(length: u32, shown: usize) -> Option<u32> {
     (length > shown).then(|| length - shown)
 }
 
-/// Cut on a character boundary, not a byte one.
-fn truncate(s: &str, width: usize) -> String {
-    if s.chars().count() <= width {
-        return s.to_owned();
+/// Strip C0/C1 control characters and Unicode BiDi formatting controls from
+/// untrusted network text, replacing tabs and newlines with spaces so terminal
+/// escape sequences and TSV delimiters cannot be injected.
+fn clean(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\t' | '\r' | '\n' => out.push(' '),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                ) => {}
+            c => out.push(c),
+        }
     }
-    s.chars().take(width.saturating_sub(1)).collect::<String>() + "\u{2026}"
+    out
+}
+
+/// Cut on a character boundary, not a byte one, after stripping control characters.
+fn truncate(s: &str, width: usize) -> String {
+    let cleaned = clean(s);
+    if cleaned.chars().count() <= width {
+        return cleaned;
+    }
+    cleaned
+        .chars()
+        .take(width.saturating_sub(1))
+        .collect::<String>()
+        + "\u{2026}"
 }
 
 async fn volume(device: DeviceId, level: Option<i32>) -> Result<()> {
@@ -586,5 +625,16 @@ mod tests {
         // that is to say nothing about a remainder — not to go under zero
         // working one out.
         assert_eq!(not_shown(5, 10), None);
+    }
+
+    #[test]
+    fn clean_strips_control_and_bidi_chars_and_replaces_tsv_delimiters() {
+        assert_eq!(clean("Living\tRoom\n\r"), "Living Room  ");
+        assert_eq!(
+            clean("Track\x1b[31mRed\x1b[0m\u{9b}2J"),
+            "Track[31mRed[0m2J"
+        );
+        assert_eq!(clean("Safe\u{202e}txt\u{2066}end"), "Safetxtend");
+        assert_eq!(truncate("A\x1b[31mB\tC", 10), "A[31mB C");
     }
 }
