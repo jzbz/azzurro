@@ -1020,6 +1020,17 @@ impl Artwork {
         MadeWay { art: self, host }
     }
 
+    /// Whether the player `url` points at currently has a read out.
+    fn is_making_way(&self, url: &str) -> bool {
+        let Some(host) = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|url| url.host_str().and_then(literal_address))
+        else {
+            return false;
+        };
+        self.making_way.lock().unwrap().contains_key(&host)
+    }
+
     /// Wait while the player `url` is on has a read out. See
     /// [`Self::make_way`].
     async fn give_way(&self, url: &str) {
@@ -1333,13 +1344,19 @@ impl Artwork {
             return None;
         }
 
-        // Held across the request, not the decode: the point is to bound
-        // connections, and a permit kept through decoding would idle it.
-        let _permit = self.limit.acquire().await.ok()?;
-        // After the permit rather than before it, so a cover already queued
-        // for one when a read went out is not let straight through when it
-        // gets it.
-        self.give_way(url).await;
+        // Wait out `give_way` without holding a global `limit` permit so one
+        // player's queue read cannot starve covers for other players or CDNs.
+        // Re-check after acquiring the permit so a cover queued on `limit` when
+        // a read begins drops its permit and parks again rather than bypassing
+        // `make_way`.
+        let _permit = loop {
+            self.give_way(url).await;
+            let permit = self.limit.acquire().await.ok()?;
+            if !self.is_making_way(url) {
+                break permit;
+            }
+            drop(permit);
+        };
 
         let mut response = match self.http.get(url).timeout(FETCH_TIMEOUT).send().await {
             Ok(response) => response.error_for_status().ok()?,
@@ -3014,6 +3031,62 @@ mod tests {
     fn rubbish_is_not_an_image() {
         assert!(decode(b"", 64).is_none());
         assert!(decode(b"<html>404</html>", 64).is_none());
+    }
+
+    /// Covers parked in `give_way` for one player must not hold global
+    /// `CONCURRENT_FETCHES` permits and starve covers fetched from another
+    /// player or CDN.
+    #[tokio::test]
+    async fn making_way_on_one_host_does_not_starve_other_hosts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let host_a: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let host_b: std::net::IpAddr = "127.0.0.2".parse().unwrap();
+        let players = Players::default();
+        players.lock().unwrap().extend([host_a, host_b]);
+        let art = Arc::new(Artwork::in_memory(reqwest::Client::new(), players));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let port_b = listener.local_addr().unwrap().port();
+        let png = png_of(8, 8);
+        let _server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let png = png.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&png).await;
+                });
+            }
+        });
+
+        let _way = art.make_way(host_a);
+        let mut parked = Vec::new();
+        for i in 0..CONCURRENT_FETCHES {
+            let art = art.clone();
+            parked.push(tokio::spawn(async move {
+                art.get(&format!("http://127.0.0.1:9/cover-{i}.png"), 72)
+                    .await
+            }));
+        }
+        // Let all CONCURRENT_FETCHES tasks enter `read_or_fetch` and park.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let url_b = format!("http://127.0.0.2:{port_b}/cover.png");
+        let got = tokio::time::timeout(Duration::from_millis(500), art.get(&url_b, 72))
+            .await
+            .expect("a cover on another host must not be starved while host_a is making way");
+        assert!(got.is_some(), "host_b cover should decode cleanly");
+
+        for h in parked {
+            h.abort();
+        }
     }
 }
 
