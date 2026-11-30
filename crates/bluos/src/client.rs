@@ -906,21 +906,26 @@ impl Client {
 
         let url = self.web_url(&form.action)?;
         let request = if form.post {
-            self.http.post(url).header(
-                reqwest::header::CONTENT_TYPE,
-                "application/x-www-form-urlencoded",
-            )
+            self.http
+                .post(url)
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(body)
         } else {
-            self.http.get(format!(
-                "{url}{}{body}",
-                if form.action.contains('?') { "&" } else { "?" }
-            ))
-        };
-
-        let request = if form.post {
-            request.body(body)
-        } else {
-            request
+            let mut parsed = reqwest::Url::parse(&url).map_err(|_| Error::OffPlayer {
+                device: self.id,
+                url: url.clone(),
+            })?;
+            if !body.is_empty() {
+                let query = match parsed.query() {
+                    Some(existing) if !existing.is_empty() => format!("{existing}&{body}"),
+                    _ => body,
+                };
+                parsed.set_query(Some(&query));
+            }
+            self.http.get(parsed)
         };
 
         let response = self.send(request.timeout(REQUEST_TIMEOUT)).await?;
@@ -2403,5 +2408,81 @@ mod tests {
         assert_eq!(Repeat::from_status(0), Repeat::All);
         assert_eq!(Repeat::from_status(2), Repeat::Off);
         assert_eq!(Repeat::from_status(99), Repeat::Off);
+    }
+
+    #[tokio::test]
+    async fn get_form_submission_preserves_fragment_and_skips_empty_query() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let srv_seen = seen.clone();
+        let _server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let srv_seen = srv_seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    if let Ok(n) = stream.read(&mut buf).await {
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if let Some(line) = req.lines().next() {
+                            srv_seen.lock().unwrap().push(line.to_owned());
+                        }
+                    }
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let client = Client::with_http(
+            DeviceId::new(std::net::Ipv4Addr::LOCALHOST, addr.port()),
+            http_client().unwrap(),
+        );
+
+        let form_with_fragment = crate::forms::Form {
+            action: format!("http://127.0.0.1:{}/wifi#top", addr.port()),
+            post: false,
+            fields: vec![crate::forms::Field {
+                name: "ssid".to_owned(),
+                ..Default::default()
+            }],
+            hidden: Default::default(),
+            submits: Vec::new(),
+        };
+        let values = std::collections::BTreeMap::from([("ssid".to_owned(), "Home".to_owned())]);
+        let pressed = crate::forms::Submit {
+            name: String::new(),
+            label: "Save".to_owned(),
+        };
+        client
+            .submit_form(&form_with_fragment, &values, &pressed)
+            .await
+            .unwrap();
+
+        let empty_form = crate::forms::Form {
+            action: format!("http://127.0.0.1:{}/wifi", addr.port()),
+            post: false,
+            fields: Vec::new(),
+            hidden: Default::default(),
+            submits: Vec::new(),
+        };
+        client
+            .submit_form(&empty_form, &Default::default(), &pressed)
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(
+            requests,
+            vec![
+                "GET /wifi?ssid=Home HTTP/1.1".to_owned(),
+                "GET /wifi HTTP/1.1".to_owned(),
+            ]
+        );
     }
 }
