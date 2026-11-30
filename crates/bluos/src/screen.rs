@@ -687,6 +687,11 @@ pub fn parse(xml: &str) -> Result<Screen> {
             "no <screen>, <contextMenu> or <queue> element".into(),
         ));
     }
+    if !stack.is_empty() {
+        return Err(Error::Screen(
+            "truncated XML: unclosed element at EOF".into(),
+        ));
+    }
 
     // A document whose items sit straight under <screen> still needs somewhere
     // to keep them.
@@ -2935,6 +2940,14 @@ mod tests {
         assert_eq!(
             without_playnow("playn%26playnow%3D1ow%3D1%26"),
             (String::new(), true)
+        );
+    }
+
+    #[test]
+    fn truncated_screen_xml_is_rejected() {
+        assert!(
+            parse(r#"<screen screenTitle="Home"><list><item title="One"/>"#).is_err(),
+            "truncated <screen> with unclosed elements at EOF must return an error"
         );
     }
     #[test]

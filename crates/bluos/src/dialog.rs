@@ -74,6 +74,7 @@ pub fn parse(xml: &str) -> Result<Option<Dialog>> {
 
     let mut dialog: Option<Dialog> = None;
     let mut button: Option<Choice> = None;
+    let mut depth: usize = 0;
 
     loop {
         // `Start` and `Empty` carry the same attributes and differ only in
@@ -83,9 +84,13 @@ pub fn parse(xml: &str) -> Result<Option<Dialog>> {
         let (e, closed) = match reader.read_event() {
             Err(e) => return Err(Error::Screen(format!("dialog: {e}"))),
             Ok(Event::Eof) => break,
-            Ok(Event::Start(e)) => (e, false),
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                (e, false)
+            }
             Ok(Event::Empty(e)) => (e, true),
             Ok(Event::End(e)) => {
+                depth = depth.saturating_sub(1);
                 if local_name(e.name().as_ref()) == "button"
                     && let (Some(done), Some(dialog)) = (button.take(), dialog.as_mut())
                 {
@@ -138,6 +143,12 @@ pub fn parse(xml: &str) -> Result<Option<Dialog>> {
             }
             _ => {}
         }
+    }
+
+    if dialog.is_some() && depth > 0 {
+        return Err(Error::Screen(
+            "dialog: truncated XML: unclosed element at EOF".into(),
+        ));
     }
 
     Ok(dialog)
@@ -206,5 +217,13 @@ mod tests {
             .expect("is a dialog");
         assert_eq!(dialog.title.as_deref(), Some("Wait"));
         assert!(dialog.choices.is_empty());
+    }
+
+    #[test]
+    fn truncated_dialog_xml_is_rejected() {
+        assert!(
+            parse(r#"<dialog title="Replace?"><button text="Yes">"#).is_err(),
+            "truncated <dialog> with unclosed tags at EOF must return an error"
+        );
     }
 }
