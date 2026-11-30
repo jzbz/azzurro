@@ -23,14 +23,26 @@ pub struct Queue {
     pub length: u32,
     /// Queue identity. Matches [`Status::pid`], and changes when the queue is
     /// replaced — which is the cue to re-read it.
-    #[serde(rename = "@id")]
+    #[serde(rename = "@id", default, deserialize_with = "crate::status::lenient")]
     pub id: Option<u32>,
-    #[serde(rename = "@shuffle")]
+    #[serde(
+        rename = "@shuffle",
+        default,
+        deserialize_with = "crate::status::lenient"
+    )]
     pub shuffle: Option<u8>,
-    #[serde(rename = "@repeat")]
+    #[serde(
+        rename = "@repeat",
+        default,
+        deserialize_with = "crate::status::lenient"
+    )]
     pub repeat: Option<u8>,
     /// Set once the queue has been edited away from whatever loaded it.
-    #[serde(rename = "@modified")]
+    #[serde(
+        rename = "@modified",
+        default,
+        deserialize_with = "crate::status::lenient"
+    )]
     pub modified: Option<u8>,
 
     #[serde(default, rename = "song")]
@@ -103,7 +115,7 @@ pub struct QueueSong {
     /// a year.
     pub date: Option<String>,
     /// Track length in whole seconds.
-    #[serde(rename = "time")]
+    #[serde(rename = "time", default, deserialize_with = "crate::status::lenient")]
     pub seconds: Option<u32>,
     /// `cd`, `hd`, `dolbyAtmos`, and so on.
     pub quality: Option<String>,
@@ -320,5 +332,24 @@ mod tests {
         assert!(!q.describes(&replaced));
         assert_eq!(q.cursor(&replaced), None);
         assert_eq!(q.cursor(&Status::default()), None);
+    }
+
+    #[test]
+    fn empty_numeric_tags_and_attributes_do_not_fail_queue_parse() {
+        let xml = r#"<playlist length="1" id="" shuffle="" repeat="" modified="">
+            <song service="TuneIn" id="0">
+                <title>Live Stream</title>
+                <time/>
+            </song>
+        </playlist>"#;
+        let q: Queue = quick_xml::de::from_str(xml).expect("empty numeric tags should parse");
+        assert_eq!(q.length, 1);
+        assert_eq!(q.id, None);
+        assert_eq!(q.shuffle, None);
+        assert_eq!(q.repeat, None);
+        assert_eq!(q.modified, None);
+        assert_eq!(q.songs.len(), 1);
+        assert_eq!(q.songs[0].seconds, None);
+        assert_eq!(q.songs[0].duration(), None);
     }
 }

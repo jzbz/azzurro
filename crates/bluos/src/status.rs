@@ -25,7 +25,7 @@ use crate::device::DeviceId;
 /// already, so one left blank, or written as something that is not a number,
 /// reads as one the player did not say. `default` has to sit beside this on
 /// each field: a `deserialize_with` no longer lets a missing element be `None`.
-fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: std::str::FromStr,
