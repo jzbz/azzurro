@@ -4715,20 +4715,27 @@ impl Backend {
         }
 
         let id = DeviceId::new(announce.address, player.port());
-
-        // Who is announcing, rather than where from. A player that is given a
-        // new address by a DHCP lease is the same speaker in the same room,
-        // and keyed by address alone it used to become a second row that
-        // never went away — while the first went on polling an address
-        // nothing answers, holding the name on the desktop's media controls.
         let identity = identity_of(&announce.node_id);
+        self.adopt_local(id, player, identity, http);
+    }
+
+    fn adopt_local(
+        &self,
+        id: DeviceId,
+        player: &bluos::lsdp::Record,
+        identity: Option<String>,
+        http: &reqwest::Client,
+    ) {
         // Before the cap below rather than after it: retiring the address the
         // player has left is what makes room for the one it is announcing
         // from, and a household at the cap would otherwise never be able to
-        // follow a move.
-        let carry = identity
+        // follow a move. Only a brand-new player (when `move_entry` retired
+        // nothing) is checked against `MAX_TRACKED`, so a move can never
+        // retire the old entry and orphan `selected` when the registry is
+        // already over the cap or another task races to fill the freed slot.
+        let moved = identity
             .as_deref()
-            .is_some_and(|identity| self.moved_here(identity, id));
+            .and_then(|identity| self.move_entry(identity, id));
 
         // A cap on top, because a subnet is not itself small: one datagram can
         // carry dozens of identities and a wide netmask leaves room for
@@ -4736,7 +4743,7 @@ impl Backend {
         // O(n) rebuild of the player list. Far above any real system — the
         // largest BluOS install is a few dozen zones — so the only thing this
         // can turn away is a flood.
-        {
+        if moved.is_none() {
             let registry = self.registry.lock().unwrap();
             if registry.len() >= MAX_TRACKED && !registry.contains_key(&id) {
                 tracing::warn!("ignoring an announcement: already tracking {MAX_TRACKED} players");
@@ -4757,14 +4764,14 @@ impl Backend {
         // and the transport and warms the browser for the player it names, and
         // one handled in the gap would have found nothing to do any of that
         // from and left the pane empty. Which player is selected has already
-        // moved, inside `moved_here`, because that part cannot wait for a
+        // moved, inside `move_entry`, because that part cannot wait for a
         // command to be drained without the window blanking; see the note
         // there.
         //
         // Not `Select`, which is a person's choice. The move is nobody's: a
         // selection nobody had chosen stays one that can still give way to a
         // player that answers, and one somebody had chosen stays theirs.
-        if carry {
+        if moved == Some(true) {
             let _ = self.commands.send(Command::Carried(id));
         }
     }
@@ -4840,7 +4847,15 @@ impl Backend {
     /// host and not a port, so the price is a player that came back on
     /// another port as well, which is not followed — and that is no worse
     /// than being unable to tell a box's zones apart.
+    #[cfg(test)]
     fn moved_here(&self, identity: &str, to: DeviceId) -> bool {
+        self.move_entry(identity, to).unwrap_or(false)
+    }
+
+    /// Retire whatever is tracked for `identity` at another address on the same
+    /// port. Returns `None` when nothing was retired, or `Some(carried)` where
+    /// `carried` says whether `selected` moved onto `to`.
+    fn move_entry(&self, identity: &str, to: DeviceId) -> Option<bool> {
         let (old, occupied, answered, was_upgrading) = {
             let mut registry = self.registry.lock().unwrap();
             let elsewhere: Vec<DeviceId> = registry
@@ -4851,7 +4866,7 @@ impl Backend {
                 .map(|(at, _)| *at)
                 .collect();
             let old = match elsewhere[..] {
-                [] => return false,
+                [] => return None,
                 [first, ..] if elsewhere.iter().all(|at| at.host == first.host) => {
                     let Some(old) = elsewhere.iter().find(|at| at.port == to.port) else {
                         // Not a warning: every repeat announcement from a
@@ -4864,7 +4879,7 @@ impl Backend {
                             "only other zones of this player are left at its old host; \
                              not moving any of them"
                         );
-                        return false;
+                        return None;
                     };
                     *old
                 }
@@ -4873,7 +4888,7 @@ impl Backend {
                         %to,
                         "several players answer to one identity; not moving any of them"
                     );
-                    return false;
+                    return None;
                 }
             };
             let was_upgrading = registry
@@ -5104,7 +5119,7 @@ impl Backend {
         if requeue {
             tokio::spawn(fetch_queue(self.clone(), to));
         }
-        carried
+        Some(carried)
     }
 
     /// Take the address a player has left out of the files, now that the
@@ -32016,6 +32031,53 @@ mod selection_tests {
             assert!(!told.contains(&old));
             assert!(told.contains(&new));
         }
+    }
+
+    /// Moving an already-tracked player when the registry is over `MAX_TRACKED`
+    /// (for instance because manual addresses were added) must not retire the
+    /// old entry and move `selected` only to drop the new entry at the cap.
+    #[tokio::test]
+    async fn adopt_move_over_cap_does_not_orphan_selection() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::new();
+        let (backend, _rx) = backend(&http);
+
+        // Seed MAX_TRACKED + 1 entries (manual AddAddress is not capped).
+        let identity = identity_from_mac("00:11:22:33:44:88").unwrap();
+        let old = DeviceId::new(std::net::Ipv4Addr::new(127, 0, 0, 20), 11000);
+        add_row(&backend, old, &http, false);
+        backend
+            .registry
+            .lock()
+            .unwrap()
+            .get_mut(&old)
+            .unwrap()
+            .identity = Some(identity.clone());
+        for i in 0..MAX_TRACKED {
+            let filler = DeviceId::new(std::net::Ipv4Addr::new(127, 0, 1, (i + 1) as u8), 11000);
+            add_row(&backend, filler, &http, false);
+        }
+        *backend.selected.lock().unwrap() = Some(old);
+
+        let new_id = DeviceId::new(std::net::Ipv4Addr::new(127, 0, 0, 21), 11000);
+        let record = bluos::lsdp::Record {
+            class: (0, 1),
+            txt: std::collections::BTreeMap::from([
+                ("port".to_owned(), "11000".to_owned()),
+                ("name".to_owned(), "Moved".to_owned()),
+            ]),
+        };
+
+        backend.adopt_local(new_id, &record, Some(identity), &http);
+
+        assert!(
+            backend.with_entry(new_id, |_| ()).is_some(),
+            "adopt must not drop a moved player at MAX_TRACKED after retiring its old entry"
+        );
+        assert_eq!(*backend.selected.lock().unwrap(), Some(new_id));
+
+        let mut registry = backend.registry.lock().unwrap();
+        backend.retire(&mut registry, new_id);
     }
 }
 
