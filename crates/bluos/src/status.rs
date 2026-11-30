@@ -134,16 +134,26 @@ impl SyncStatus {
         // default port — so the attribute was never read, and a player on
         // 11010 was recorded at 11000.
         let parsed = match self.id.parse::<std::net::SocketAddr>() {
-            Ok(addr) => Some(DeviceId::new(addr.ip(), addr.port())),
-            Err(_) => self
-                .id
-                .parse::<std::net::IpAddr>()
-                .ok()
-                .map(|host| DeviceId::new(host, self.port.unwrap_or(crate::DEFAULT_PORT))),
+            Ok(addr) => Some(DeviceId::new(addr.ip().to_canonical(), addr.port())),
+            Err(_) => self.id.parse::<std::net::IpAddr>().ok().map(|host| {
+                DeviceId::new(
+                    host.to_canonical(),
+                    self.port.unwrap_or(crate::DEFAULT_PORT),
+                )
+            }),
+        };
+
+        let usable = |id: &DeviceId| {
+            let broadcast = matches!(id.host, std::net::IpAddr::V4(v4) if v4.is_broadcast());
+            id.port != 0
+                && !id.host.is_loopback()
+                && !id.host.is_unspecified()
+                && !id.host.is_multicast()
+                && !broadcast
         };
 
         match parsed {
-            Some(id) if !id.host.is_loopback() => id,
+            Some(id) if usable(&id) => id,
             _ => reached_at,
         }
     }
@@ -998,5 +1008,23 @@ mod tests {
         )
         .unwrap();
         assert!(!s.can_skip());
+    }
+
+    #[test]
+    fn device_id_rejects_mapped_loopback_unspecified_multicast_broadcast_and_port_zero() {
+        let reached_at: DeviceId = "192.168.1.155:11000".parse().unwrap();
+        for xml in [
+            r#"<SyncStatus etag="1" id="[::ffff:127.0.0.1]:11000" name="A" model="X"/>"#,
+            r#"<SyncStatus etag="1" id="::ffff:127.0.0.1" port="11000" name="A" model="X"/>"#,
+            r#"<SyncStatus etag="1" id="0.0.0.0:11000" name="A" model="X"/>"#,
+            r#"<SyncStatus etag="1" id="::" port="11000" name="A" model="X"/>"#,
+            r#"<SyncStatus etag="1" id="224.0.0.1:11000" name="A" model="X"/>"#,
+            r#"<SyncStatus etag="1" id="255.255.255.255:11000" name="A" model="X"/>"#,
+            r#"<SyncStatus etag="1" id="192.168.1.7:0" name="A" model="X"/>"#,
+            r#"<SyncStatus etag="1" id="192.168.1.7" port="0" name="A" model="X"/>"#,
+        ] {
+            let sync: SyncStatus = quick_xml::de::from_str(xml).unwrap();
+            assert_eq!(sync.device_id(reached_at), reached_at, "for {xml}");
+        }
     }
 }
