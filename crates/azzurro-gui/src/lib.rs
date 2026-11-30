@@ -7425,8 +7425,12 @@ impl Backend {
     /// then the inputs and services off its own Sources screen, under that
     /// screen's own headings.
     fn publish_sidebar(&self) {
-        let rows = {
+        // The kind has to survive into the model, and BrowseData has no room
+        // for it, so capture `screens` under the same lock as `rows` rather
+        // than re-reading it afterwards.
+        let (rows, screens) = {
             let browsing = self.browsing.lock().unwrap();
+            let screens = browsing.screens.len();
             let lit = browsing.lit();
             let mut rows: Vec<BrowseData> = Vec::new();
 
@@ -7515,13 +7519,9 @@ impl Backend {
                     }
                 }
             }
-            rows
+            (rows, screens)
         };
 
-        // The kind has to survive into the model, and BrowseData has no room
-        // for it, so it is recovered from whether a heading precedes: simpler
-        // to carry it explicitly.
-        let screens = self.browsing.lock().unwrap().screens.len();
         self.sent_sidebar
             .store(sidebar_fingerprint(&rows, screens), Ordering::Relaxed);
 
