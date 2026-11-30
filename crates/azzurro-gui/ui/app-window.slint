@@ -4021,7 +4021,7 @@ export component AppWindow inherits Window {
                                 if (self.settling-end) {
                                     self.content-y = min(0px, self.height - self.content-height);
                                 }
-                                if (self.content-height + self.content-y - self.height < 900px) {
+                                if (!self.settling-end && self.content-height + self.content-y - self.height < 900px) {
                                     root.browse-more();
                                 }
                             }

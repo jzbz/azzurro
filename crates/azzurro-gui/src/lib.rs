@@ -1156,7 +1156,16 @@ struct Crumb {
     /// and the End key needs the page and not the pile: ninety held of 2062
     /// aimed the last window at 1972 and showed rows that end thirty short.
     page: u32,
+    /// Cursors already fetched for this screen window, so multi-step cursor
+    /// cycles (`A -> B -> A`) stop paging instead of looping indefinitely.
+    seen_cursors: std::collections::HashSet<String>,
 }
+
+/// Cumulative auto-paging ceiling for a single browse screen.
+const MAX_SCREEN_ITEMS: usize = 50_000;
+
+/// Cumulative auto-paging ceiling for a single play queue.
+const MAX_QUEUE_SONGS: usize = 50_000;
 
 impl Browsing {
     /// Note that the trail is no longer what it was.
@@ -10028,11 +10037,13 @@ async fn open_screen(backend: Backend, id: DeviceId, uri: String, arrive: Arrive
                     .paged()
                     .map_or_else(|| screen.items().count(), |section| section.items.len())
                     as u32;
+                let seen_cursors = std::collections::HashSet::from([uri.clone()]);
                 browsing.trail.push(Crumb {
                     uri,
                     screen,
                     query,
                     page,
+                    seen_cursors,
                 });
                 let was_era = browsing.era;
                 browsing.moved_on();
@@ -10198,12 +10209,19 @@ async fn save_preset_once(backend: &Backend, client: &Client, preset: &bluos::sc
 ///
 /// Neither showed while only scrolling could ask, because a person stops
 /// scrolling. The height trigger does not get bored.
-fn next_after_page(asked: &str, arrived: Option<String>, brought: usize) -> Option<String> {
-    if brought == 0 {
+fn next_after_page(
+    asked: &str,
+    arrived: Option<String>,
+    brought: usize,
+    held: usize,
+    seen: &mut std::collections::HashSet<String>,
+) -> Option<String> {
+    seen.insert(asked.to_owned());
+    if brought == 0 || held >= MAX_SCREEN_ITEMS {
         return None;
     }
     match arrived {
-        Some(cursor) if cursor == asked => None,
+        Some(cursor) if seen.contains(&cursor) => None,
         other => other,
     }
 }
@@ -13218,6 +13236,7 @@ fn land_jump(browsing: &mut Browsing, mut page: Screen, offset: u32, era: u64, j
     }
     let brought = arriving.len();
     put_page(&mut crumb.screen, arriving, true);
+    crumb.seen_cursors.clear();
 
     // Where the window now starts, which is what tells `continuation` where
     // the next page begins. Without this the list would page from zero
@@ -13358,7 +13377,9 @@ async fn fetch_more_queue(backend: Backend, id: DeviceId, from: u32, pid: Option
     // As for the first window; see `read_queue`.
     let read = {
         let _way = backend.artwork.make_way(id.host);
-        client.queue_range(from, from + QUEUE_WINDOW - 1).await
+        client
+            .queue_range(from, from.saturating_add(QUEUE_WINDOW - 1))
+            .await
     };
     // Cleared before anything else can return, so a failure does not wedge the
     // list into never asking again.
@@ -13406,7 +13427,8 @@ async fn fetch_more_queue(backend: Backend, id: DeviceId, from: u32, pid: Option
         // that re-reads the queue in that gap replaces the list `had` was
         // counted against. See [`Walk::From`].
         let run = backend.thumbnails.load(Ordering::Relaxed);
-        queue.songs.extend(more.songs);
+        let room = MAX_QUEUE_SONGS.saturating_sub(queue.songs.len());
+        queue.songs.extend(more.songs.into_iter().take(room));
         // The player's own count wins: tracks can be added or removed between
         // one window and the next, and the header reads from this.
         queue.length = more.length;
@@ -17167,7 +17189,7 @@ async fn run_commands(
                 let Some((held, total, pid)) = held else {
                     continue;
                 };
-                if held >= total {
+                if held >= total || held as usize >= MAX_QUEUE_SONGS {
                     continue;
                 }
                 {
@@ -17492,7 +17514,14 @@ async fn run_commands(
                                 let arriving = more.take_page();
                                 let brought = arriving.len();
                                 put_page(&mut crumb.screen, arriving, false);
-                                let onward = next_after_page(&next, pointed.or(counted), brought);
+                                let total_items = crumb.screen.items().count();
+                                let onward = next_after_page(
+                                    &next,
+                                    pointed.or(counted),
+                                    brought,
+                                    total_items,
+                                    &mut crumb.seen_cursors,
+                                );
                                 tracing::debug!(
                                     %id,
                                     brought,
@@ -22691,8 +22720,15 @@ mod tests {
 
     #[test]
     fn a_page_that_brought_rows_keeps_paging() {
+        let mut seen = std::collections::HashSet::new();
         assert_eq!(
-            next_after_page("/ui/x?page=2", Some("/ui/x?page=3".to_owned()), 30),
+            next_after_page(
+                "/ui/x?page=2",
+                Some("/ui/x?page=3".to_owned()),
+                30,
+                60,
+                &mut seen
+            ),
             Some("/ui/x?page=3".to_owned())
         );
     }
@@ -22701,8 +22737,15 @@ mod tests {
     fn a_page_that_brought_nothing_is_the_end() {
         // Even when the player hands over another cursor. Asking again gets
         // the same nothing, and with a height trigger that is a loop.
+        let mut seen = std::collections::HashSet::new();
         assert_eq!(
-            next_after_page("/ui/x?page=9", Some("/ui/x?page=10".to_owned()), 0),
+            next_after_page(
+                "/ui/x?page=9",
+                Some("/ui/x?page=10".to_owned()),
+                0,
+                270,
+                &mut seen
+            ),
             None
         );
     }
@@ -22711,15 +22754,64 @@ mod tests {
     fn a_cursor_that_repeats_itself_is_the_end() {
         // The player pointing at the page just fetched. Following it walks the
         // same rows forever.
+        let mut seen = std::collections::HashSet::new();
         assert_eq!(
-            next_after_page("/ui/x?page=4", Some("/ui/x?page=4".to_owned()), 30),
+            next_after_page(
+                "/ui/x?page=4",
+                Some("/ui/x?page=4".to_owned()),
+                30,
+                120,
+                &mut seen
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn multi_step_cursor_cycles_and_item_cap_stop_paging() {
+        let mut seen = std::collections::HashSet::from(["/ui/x?page=1".to_owned()]);
+        // Page 2 -> Page 3 is new.
+        assert_eq!(
+            next_after_page(
+                "/ui/x?page=2",
+                Some("/ui/x?page=3".to_owned()),
+                30,
+                60,
+                &mut seen
+            ),
+            Some("/ui/x?page=3".to_owned())
+        );
+        // Page 3 -> Page 2 closes a 2-step cycle and stops.
+        assert_eq!(
+            next_after_page(
+                "/ui/x?page=3",
+                Some("/ui/x?page=2".to_owned()),
+                30,
+                90,
+                &mut seen
+            ),
+            None
+        );
+        // Reaching MAX_SCREEN_ITEMS stops even on a fresh cursor.
+        assert_eq!(
+            next_after_page(
+                "/ui/x?page=4",
+                Some("/ui/x?page=5".to_owned()),
+                30,
+                MAX_SCREEN_ITEMS,
+                &mut seen
+            ),
             None
         );
     }
 
     #[test]
     fn a_page_with_no_cursor_is_the_end_as_it_always_was() {
-        assert_eq!(next_after_page("/ui/x?page=4", None, 30), None);
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(
+            next_after_page("/ui/x?page=4", None, 30, 120, &mut seen),
+            None
+        );
     }
 
     fn song(title: &str) -> bluos::screen::Item {
@@ -22760,6 +22852,7 @@ mod tests {
             },
             query: None,
             page: 30,
+            seen_cursors: Default::default(),
         }
     }
 
@@ -30649,6 +30742,7 @@ mod selection_tests {
                 screen: bluos::screen::parse(fixtures::home()).expect("a screen"),
                 query: None,
                 page: 0,
+                seen_cursors: Default::default(),
             });
         }
         backend.publish_browse();
@@ -33740,6 +33834,7 @@ mod thumbnail_tests {
                 },
                 query: None,
                 page: rows,
+                seen_cursors: Default::default(),
             });
         }
         backend.publish_browse();
@@ -33836,6 +33931,7 @@ mod thumbnail_tests {
                 },
                 query: None,
                 page: 0,
+                seen_cursors: Default::default(),
             });
         }
         backend.publish_browse();
@@ -34174,6 +34270,7 @@ mod thumbnail_tests {
                 },
                 query: None,
                 page: 0,
+                seen_cursors: Default::default(),
             });
         }
         backend.publish_browse();
@@ -34418,6 +34515,7 @@ mod thumbnail_tests {
                 },
                 query: None,
                 page: COVERS,
+                seen_cursors: Default::default(),
             });
         }
         backend.publish_browse();
@@ -35503,6 +35601,7 @@ mod thumbnail_tests {
             screen: Screen::default(),
             query: None,
             page: 0,
+            seen_cursors: Default::default(),
         });
         open_albums(&backend, &player, COVERS);
         player.delay("/Artwork", Duration::from_secs(30));
@@ -35564,6 +35663,7 @@ mod thumbnail_tests {
             screen: bluos::screen::parse(NAMED_LIKE_A_BUTTON).expect("parses"),
             query: None,
             page: 0,
+            seen_cursors: Default::default(),
         });
     }
 
