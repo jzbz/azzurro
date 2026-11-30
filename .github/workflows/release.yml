@@ -988,7 +988,7 @@ jobs:
           # beside it, and the SHA256SUMS signed next would vouch for the two
           # commits mixed. A rebuild of the same commit keeps it.
           macos="azzurro-$TAG-macos-universal.zip"
-          if grep -qx "$macos" <<<"$assets" && [ "$built" != "$BUILD_SHA" ]; then
+          if grep -Fqx "$macos" <<<"$assets" && [ "$built" != "$BUILD_SHA" ]; then
             gh release delete-asset "$TAG" "$macos" \
               --repo "$GITHUB_REPOSITORY" --yes
             echo "::warning::$TAG carried $macos built from ${built:-an unrecorded commit},"
@@ -1001,7 +1001,7 @@ jobs:
           if [ "$built" != "$BUILD_SHA" ]; then
             for arch in x86_64 aarch64; do
               name="azzurro-$TAG-$arch.flatpak"
-              if grep -qx "$name" <<<"$assets" && [ ! -e "$name" ]; then
+              if grep -Fqx "$name" <<<"$assets" && [ ! -e "$name" ]; then
                 gh release delete-asset "$TAG" "$name" \
                   --repo "$GITHUB_REPOSITORY" --yes
                 echo "::warning::$TAG carried $name built from ${built:-an unrecorded commit},"

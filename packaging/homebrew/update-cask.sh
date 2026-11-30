@@ -150,7 +150,7 @@ sed -e "s/^  version \".*\"$/  version \"$VERSION\"/" \
 
 # sed reports success whether or not a pattern matched, so a template whose
 # stanzas were reformatted would otherwise pass through with the old values.
-if ! grep -qx "  version \"$VERSION\"" "$NEW" || ! grep -qx "  sha256 \"$SUM\"" "$NEW"; then
+if ! grep -Fqx "  version \"$VERSION\"" "$NEW" || ! grep -Fqx "  sha256 \"$SUM\"" "$NEW"; then
     echo "error: the template's version or sha256 line was not rewritten" >&2
     exit 1
 fi
