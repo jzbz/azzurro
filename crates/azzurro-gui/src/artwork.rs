@@ -3193,13 +3193,17 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let host_a: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-        let host_b: std::net::IpAddr = "127.0.0.2".parse().unwrap();
+        // `host_a` never dials because `make_way` parks its fetches before any
+        // connection opens; `host_b` binds 127.0.0.1, which works on macOS
+        // (where 127.0.0.2 is not configured on lo0 by default) as well as
+        // Linux and Windows.
+        let host_a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let host_b: std::net::IpAddr = "127.0.0.1".parse().unwrap();
         let players = Players::default();
         players.lock().unwrap().extend([host_a, host_b]);
         let art = Arc::new(Artwork::in_memory(reqwest::Client::new(), players));
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port_b = listener.local_addr().unwrap().port();
         let png = png_of(8, 8);
         let _server = tokio::spawn(async move {
@@ -3223,14 +3227,14 @@ mod tests {
         for i in 0..CONCURRENT_FETCHES {
             let art = art.clone();
             parked.push(tokio::spawn(async move {
-                art.get(&format!("http://127.0.0.1:9/cover-{i}.png"), 72)
+                art.get(&format!("http://192.0.2.1:9/cover-{i}.png"), 72)
                     .await
             }));
         }
         // Let all CONCURRENT_FETCHES tasks enter `read_or_fetch` and park.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let url_b = format!("http://127.0.0.2:{port_b}/cover.png");
+        let url_b = format!("http://127.0.0.1:{port_b}/cover.png");
         let got = tokio::time::timeout(Duration::from_millis(500), art.get(&url_b, 72))
             .await
             .expect("a cover on another host must not be starved while host_a is making way");
