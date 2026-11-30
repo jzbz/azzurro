@@ -1188,6 +1188,7 @@ impl Artwork {
         let mut refetched = false;
         let decoded = loop {
             let (bytes, from) = self.bytes(url).await?;
+            let raw = (from == Source::Network).then(|| Arc::clone(&bytes));
 
             // Decoding a large JPEG is tens of milliseconds and would otherwise
             // occupy an async worker doing nothing else. The permit is held
@@ -1225,7 +1226,12 @@ impl Artwork {
             .flatten();
 
             match out {
-                Some(decoded) => break decoded,
+                Some(decoded) => {
+                    if let Some(raw) = raw {
+                        self.cache_on_disk(url, raw);
+                    }
+                    break decoded;
+                }
                 None if from == Source::Disk && !refetched => {
                     refetched = true;
                     self.discard(url).await;
@@ -1419,51 +1425,55 @@ impl Artwork {
             }
         }
         if !looks_like_an_image(&bytes) {
-            tracing::debug!(url, "not caching a reply that is not an image");
-            return Some((Arc::new(bytes), Source::Network));
+            tracing::debug!(url, "reply does not look like an image");
         }
+        Some((Arc::new(bytes), Source::Network))
+    }
 
-        let bytes = Arc::new(bytes);
-        if let Some(path) = path {
-            let copy = Arc::clone(&bytes);
-            // Every so often, check the directory has not run away. Counted
-            // here rather than timed, because writing is what fills it.
-            let due = self
-                .written
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                + 1;
-            let sweep = due
-                .is_multiple_of(PRUNE_EVERY)
-                .then(|| self.disk.clone())
-                .flatten();
+    /// Persist decoded cover bytes to the disk cache.
+    ///
+    /// Called only after `decode()` succeeds so corrupt, unsupported, or
+    /// crash-inducing payloads cannot be persisted onto disk and replayed on
+    /// every future startup.
+    fn cache_on_disk(&self, url: &str, bytes: Arc<Vec<u8>>) {
+        let Some(dir) = &self.disk else { return };
+        let path = dir.join(file_name(url));
+        // Every so often, check the directory has not run away. Counted
+        // here rather than timed, because writing is what fills it.
+        let due = self
+            .written
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let sweep = due
+            .is_multiple_of(PRUNE_EVERY)
+            .then(|| self.disk.clone())
+            .flatten();
 
-            tokio::spawn(async move {
-                let written = tokio::task::spawn_blocking(move || {
-                    // Written beside the target and renamed onto it. A rename
-                    // within one filesystem is atomic, so a reader sees either
-                    // the old file or the whole new one — where writing in
-                    // place could leave a truncated file that every later read
-                    // accepts, since the read only checks the file is not
-                    // empty. `panic = "abort"` makes dying mid-write an
-                    // ordinary event rather than an exotic one.
-                    let temp = temp_name(&path);
-                    let out = std::fs::write(&temp, &*copy)
-                        .and_then(|()| std::fs::rename(&temp, &path))
-                        .inspect_err(|_| {
-                            let _ = std::fs::remove_file(&temp);
-                        });
-                    if let Some(dir) = sweep {
-                        prune(&dir);
-                    }
-                    out
-                })
-                .await;
-                if let Ok(Err(e)) = written {
-                    tracing::debug!("could not cache artwork: {e}");
+        tokio::spawn(async move {
+            let written = tokio::task::spawn_blocking(move || {
+                // Written beside the target and renamed onto it. A rename
+                // within one filesystem is atomic, so a reader sees either
+                // the old file or the whole new one — where writing in
+                // place could leave a truncated file that every later read
+                // accepts, since the read only checks the file is not
+                // empty. `panic = "abort"` makes dying mid-write an
+                // ordinary event rather than an exotic one.
+                let temp = temp_name(&path);
+                let out = std::fs::write(&temp, &*bytes)
+                    .and_then(|()| std::fs::rename(&temp, &path))
+                    .inspect_err(|_| {
+                        let _ = std::fs::remove_file(&temp);
+                    });
+                if let Some(dir) = sweep {
+                    prune(&dir);
                 }
-            });
-        }
-        Some((bytes, Source::Network))
+                out
+            })
+            .await;
+            if let Ok(Err(e)) = written {
+                tracing::debug!("could not cache artwork: {e}");
+            }
+        });
     }
 }
 
@@ -1512,6 +1522,15 @@ fn decode(bytes: &[u8], size: u32) -> Option<Pixels> {
         .with_guessed_format()
         .inspect_err(|e| tracing::debug!("unrecognizable artwork: {e}"))
         .ok()?;
+    if reader.format() == Some(image::ImageFormat::WebP) {
+        let webp = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes))
+            .inspect_err(|e| tracing::debug!("unreadable webp artwork: {e}"))
+            .ok()?;
+        if webp.has_animation() {
+            tracing::debug!("skipping animated webp artwork");
+            return None;
+        }
+    }
     reader.limits(limits);
 
     let image = reader
@@ -2654,6 +2673,49 @@ mod tests {
             server.served.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "the refetch is one attempt, not one per call"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animated_webp_is_rejected_before_decoding() {
+        // Minimal RIFF/WEBP with VP8X animation flag (0x02), 4x4 canvas, and an
+        // ANIM chunk — enough for WebPDecoder::new to recognize an animated WebP.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"WEBP");
+        // VP8X chunk (10 bytes): flags=0x02 (animation), reserved=0, w-1=3, h-1=3
+        payload.extend_from_slice(b"VP8X");
+        payload.extend_from_slice(&10u32.to_le_bytes());
+        payload.extend_from_slice(&[0x02, 0, 0, 0, 3, 0, 0, 3, 0, 0]);
+        // ANIM chunk (6 bytes): bg color + loop count
+        payload.extend_from_slice(b"ANIM");
+        payload.extend_from_slice(&6u32.to_le_bytes());
+        payload.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        webp.extend_from_slice(&payload);
+
+        assert!(
+            decode(&webp, 72).is_none(),
+            "animated WebP must be rejected before frame decoding"
+        );
+    }
+
+    #[tokio::test]
+    async fn undecodable_network_reply_is_not_written_to_disk_cache() {
+        let dir = scratch("art-no-cache-undecodable");
+        let art = art_in(&dir);
+        let server = serving(vec![a_broken_png()], Duration::ZERO).await;
+        let url = format!("http://{}/Artwork?album=Corrupt", server.addr);
+
+        assert!(art.get(&url, 72).await.is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !dir.join(file_name(&url)).exists(),
+            "undecodable bytes must not be persisted to the disk cache"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
