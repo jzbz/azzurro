@@ -12955,7 +12955,7 @@ fn stops_sent(index: &[bluos::screen::Jump], key: &str) -> Vec<u32> {
 /// change the answer to it: it is asked once, of the rows as the player sent
 /// them.
 fn out_of_place(rows: &[BrowseData]) -> usize {
-    let keys: Vec<String> = rows
+    let keys: Vec<std::borrow::Cow<'static, str>> = rows
         .iter()
         .filter(|row| !row.heading)
         .map(|row| leading_key(&row.title))
@@ -12966,7 +12966,8 @@ fn out_of_place(rows: &[BrowseData]) -> usize {
     // repeats for every row filed under it.
     let mut tails: Vec<&str> = Vec::new();
     for key in &keys {
-        let at = tails.partition_point(|end| *end <= key.as_str());
+        let key: &str = key.as_ref();
+        let at = tails.partition_point(|end| *end <= key);
         if at == tails.len() {
             tails.push(key);
         } else {
@@ -13013,11 +13014,13 @@ fn collate(blocks: &mut [BlockData]) {
     // handful out of place means an alphabetical list with codepoint stragglers
     // on the end. A tenth of them means something that was never alphabetical —
     // an album's tracks are in track order — and it is left exactly as sent.
-    if out_of_place(rows) * 10 > rows.len() {
+    let misplaced = out_of_place(rows);
+    if misplaced == 0 || misplaced * 10 > rows.len() {
         return;
     }
-    // Stable, so rows sharing a letter keep the order the player gave them.
-    rows.sort_by_key(|row| leading_key(&row.title));
+    // Stable, so rows sharing a letter keep the order the player gave them;
+    // cached keys evaluate `leading_key` O(n) times instead of O(n log n).
+    rows.sort_by_cached_key(|row| leading_key(&row.title));
 }
 
 /// Letters for a list the player did not index, with where each one starts.
@@ -13073,7 +13076,7 @@ fn derived_index(blocks: &[BlockData]) -> Vec<(String, Vec<i32>)> {
 /// cycle through arbitrary rows.
 fn letters(rows: &[BrowseData]) -> Option<Vec<(String, Vec<i32>)>> {
     let mut index: Vec<(String, Vec<i32>)> = Vec::new();
-    let mut last: Option<String> = None;
+    let mut last: Option<std::borrow::Cow<'static, str>> = None;
     let mut runs = 0usize;
     let mut repeats = 0usize;
 
@@ -13084,14 +13087,14 @@ fn letters(rows: &[BrowseData]) -> Option<Vec<(String, Vec<i32>)>> {
             continue;
         }
         let key = leading_key(&row.title);
-        if last.as_deref() != Some(key.as_str()) {
+        if last.as_deref() != Some(key.as_ref()) {
             runs += 1;
-            match index.iter_mut().find(|(k, _)| *k == key) {
+            match index.iter_mut().find(|(k, _)| k.as_str() == key.as_ref()) {
                 Some((_, stops)) => {
                     stops.push(at as i32);
                     repeats += 1;
                 }
-                None => index.push((key.clone(), vec![at as i32])),
+                None => index.push((key.as_ref().to_owned(), vec![at as i32])),
             }
             last = Some(key);
         }
@@ -13115,10 +13118,22 @@ fn letters(rows: &[BrowseData]) -> Option<Vec<(String, Vec<i32>)>> {
 ///
 /// A script with neither case nor a Latin base keeps itself here and is
 /// collected into one entry by [`bar_keys`].
-fn leading_key(title: &str) -> String {
+fn leading_key(title: &str) -> std::borrow::Cow<'static, str> {
+    const ASCII: [&str; 26] = [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
+        "S", "T", "U", "V", "W", "X", "Y", "Z",
+    ];
     match title.chars().find(|c| !c.is_whitespace()) {
-        Some(c) if c.is_alphabetic() => base_letter(c).to_uppercase().to_string(),
-        _ => "#".to_owned(),
+        Some(c) if c.is_alphabetic() => {
+            let base = base_letter(c);
+            if base.is_ascii_alphabetic() {
+                let idx = (base.to_ascii_uppercase() as u8 - b'A') as usize;
+                std::borrow::Cow::Borrowed(ASCII[idx])
+            } else {
+                std::borrow::Cow::Owned(base.to_uppercase().to_string())
+            }
+        }
+        _ => std::borrow::Cow::Borrowed("#"),
     }
 }
 
@@ -18448,6 +18463,49 @@ mod index_tests {
         let e = &index.iter().find(|(k, _)| k == "E").expect("an E").1;
         assert_eq!(c.len(), 1);
         assert_eq!(e.len(), 1);
+    }
+
+    #[test]
+    fn leading_key_matches_reference_across_bmp_and_collate_is_identical() {
+        for code in 0u32..=0xFFFF {
+            let Some(c) = char::from_u32(code) else {
+                continue;
+            };
+            let title = c.to_string();
+            let expected = match title.chars().find(|ch| !ch.is_whitespace()) {
+                Some(ch) if ch.is_alphabetic() => base_letter(ch).to_uppercase().to_string(),
+                _ => "#".to_owned(),
+            };
+            assert_eq!(
+                leading_key(&title).as_ref(),
+                expected.as_str(),
+                "U+{code:04X}"
+            );
+        }
+
+        // Verify `collate` matches stable `sort_by_key` on both already-sorted
+        // lists (`out_of_place == 0`) and lists with accented/lowercase/CJK
+        // stragglers.
+        let mut sorted = one_block(&genres());
+        let expected_sorted: Vec<String> = sorted[0].rows.iter().map(|r| r.title.clone()).collect();
+        collate(&mut sorted);
+        let actual_sorted: Vec<String> = sorted[0].rows.iter().map(|r| r.title.clone()).collect();
+        assert_eq!(actual_sorted, expected_sorted);
+
+        let mut with_stragglers = genres();
+        with_stragglers.push("classical".to_owned());
+        with_stragglers.push("\u{C9}lectronique".to_owned());
+        with_stragglers.push("\u{6797}\u{61B6}\u{84EE}".to_owned());
+        let mut actual = one_block(&with_stragglers);
+        let mut expected = one_block(&with_stragglers);
+        collate(&mut actual);
+        expected[0]
+            .rows
+            .sort_by_key(|row| leading_key(&row.title).into_owned());
+        let actual_titles: Vec<&str> = actual[0].rows.iter().map(|r| r.title.as_str()).collect();
+        let expected_titles: Vec<&str> =
+            expected[0].rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(actual_titles, expected_titles);
     }
 
     #[test]
