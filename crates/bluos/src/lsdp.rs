@@ -182,6 +182,9 @@ pub fn parse(packet: &[u8]) -> Result<Decoded> {
     // Byte 0 is the header length and doubles as the offset of the first
     // message, which is how the official decoder finds it.
     let mut pos = packet[0] as usize;
+    if pos < 6 {
+        return Err(Error::Lsdp("header length below 6 bytes"));
+    }
     let mut out = Decoded::default();
     // Only the first is kept: one line naming what went wrong is a
     // diagnostic, and a line per malformed message in a hostile packet is a
@@ -368,5 +371,16 @@ mod tests {
         // there is no framing to walk and nothing to report about.
         assert!(parse(b"").is_err());
         assert!(parse(b"\x06XXXX\x01").is_err());
+    }
+
+    #[test]
+    fn header_length_below_six_is_rejected() {
+        for hdr_len in 0u8..6 {
+            let packet = [hdr_len, b'L', b'S', b'D', b'P', 1];
+            assert!(
+                parse(&packet).is_err(),
+                "header length {hdr_len} overlaps the 6-byte LSDP header and must be rejected"
+            );
+        }
     }
 }
