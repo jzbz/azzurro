@@ -15773,8 +15773,10 @@ async fn run_commands(
 
                 backend.browsing.lock().unwrap().show(Pane::Browse);
                 backend.publish_pane();
+                let mut ticket = backend.write_lane(id).enter();
                 let backend = backend.clone();
                 tokio::spawn(async move {
+                    ticket.wait().await;
                     match client.edit_preset(asked.0, &asked.1).await {
                         Ok(()) => {
                             say(&backend.ui, "Preset renamed");
@@ -17723,8 +17725,12 @@ async fn run_commands(
                 };
 
                 // Both calls go to the master: it owns the group, and the
-                // slave only learns about it afterwards.
+                // slave only learns about it afterwards. Serialized on the
+                // master's write lane so rapid grouping presses do not race
+                // over the group's membership list.
+                let mut ticket = backend.write_lane(master).enter();
                 tokio::spawn(async move {
+                    ticket.wait().await;
                     let result = if joined {
                         client.remove_slave(target).await
                     } else {
@@ -17793,8 +17799,10 @@ async fn run_commands(
 
                     backend.browsing.lock().unwrap().show(Pane::Browse);
                     backend.publish_pane();
+                    let mut ticket = backend.write_lane(owner).enter();
                     let backend = backend.clone();
                     tokio::spawn(async move {
+                        ticket.wait().await;
                         match client.reorder_presets(prid, &moves).await {
                             Ok(()) => {
                                 say(&backend.ui, "Presets reordered");
@@ -17856,7 +17864,9 @@ async fn run_commands(
                     }
                 };
 
+                let mut ticket = backend.write_lane(master).enter();
                 tokio::spawn(async move {
+                    ticket.wait().await;
                     // One at a time: the master rebuilds the group on each
                     // call, and issuing them together has them race over the
                     // same membership list.
@@ -30292,6 +30302,40 @@ mod selection_tests {
             "only the one request, from the first press: {:?}",
             master.asked()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn back_to_back_grouping_writes_serialize_through_the_masters_write_lane() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::new();
+        let master = Player::start().await;
+        master.delay("/AddSlave", SLOW);
+        let (backend, rx) = backend(&http);
+        let at = |last| DeviceId::new(std::net::Ipv4Addr::new(127, 0, 0, last), master.id().port);
+        let (first, second) = (at(2), at(3));
+        add_row(&backend, master.id(), &http, true);
+        add_row(&backend, first, &http, true);
+        add_row(&backend, second, &http, true);
+        *backend.selected.lock().unwrap() = Some(master.id());
+        tokio::spawn(run_commands(rx, backend.clone(), None, http));
+
+        let _ = backend.commands.send(Command::ToggleGroup(first));
+        let _ = backend.commands.send(Command::ToggleGroup(second));
+
+        until("the first /AddSlave to arrive", || {
+            asked_about(&master, "/AddSlave", first)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !asked_about(&master, "/AddSlave", second),
+            "second ToggleGroup must wait for the first /AddSlave on the master's write lane: {:?}",
+            master.asked()
+        );
+        until("the second /AddSlave after the first completes", || {
+            asked_about(&master, "/AddSlave", second)
+        })
+        .await;
     }
 
     /// Choosing a player publishes the cards again, judged against it.
