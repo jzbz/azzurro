@@ -15901,7 +15901,10 @@ async fn run_commands(
                             });
                             continue;
                         }
-                        open_in_browser(&backend.ui, url).await;
+                        let ui = backend.ui.clone();
+                        tokio::spawn(async move {
+                            open_in_browser(&ui, url).await;
+                        });
                     }
                     Some(Chosen::Write(setting, value)) => {
                         // Off the loop and in order, for the reason on
@@ -23974,6 +23977,68 @@ mod selection_tests {
             "nothing is written to the player selected now"
         );
         assert_eq!(settings_owner(&backend), Some(first.id()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn opening_a_settings_web_link_does_not_stall_the_command_loop() {
+        let _browser = watching_the_browser().await;
+        let (backend, first, _) = two_players().await;
+        first.serve(
+            "/Settings",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<settings schemaVersion="35">
+  <setting id="console" displayName="Web Console">
+    <webview url="/console"/>
+  </setting>
+</settings>"#,
+        );
+        choose(&backend, &first).await;
+        let _ = backend
+            .commands
+            .send(Command::OpenSettings(None, Step::Root));
+        until("the settings page", || {
+            settings_owner(&backend) == Some(first.id())
+        })
+        .await;
+
+        // Hold OPENED_IN_BROWSER on a background thread so launch_browser blocks.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = std::thread::spawn(move || {
+            let _guard = OPENED_IN_BROWSER.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let _ = backend.commands.send(Command::SettingAction(0));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = backend.commands.send(Command::OpenHelp);
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut help_opened = false;
+        while Instant::now() < deadline {
+            if matches!(backend.browsing.lock().unwrap().pane, Pane::Help) {
+                help_opened = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = release_tx.send(());
+        blocker.join().unwrap();
+
+        assert!(
+            help_opened,
+            "OpenHelp must not be stalled behind open_in_browser on run_commands"
+        );
+        until("the webview URL to reach launch_browser", || {
+            OPENED_IN_BROWSER
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|u| u.ends_with("/console"))
+        })
+        .await;
     }
 
     /// A switch, and two settings that need it on while it is off: a button,
