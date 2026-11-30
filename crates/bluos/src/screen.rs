@@ -1508,9 +1508,13 @@ pub struct Move {
 pub fn reordering(slots: &[u32]) -> Vec<Move> {
     // The slots to be filled are the ones being emptied — the set is the same
     // either way round, which is what makes it a permutation and what keeps it
-    // from destroying anything.
+    // from destroying anything. Duplicate or zero slot IDs cannot form a valid
+    // permutation of distinct positive preset slots.
     let mut places: Vec<u32> = slots.to_vec();
     places.sort_unstable();
+    if places.first().is_some_and(|&s| s == 0) || places.windows(2).any(|w| w[0] == w[1]) {
+        return Vec::new();
+    }
 
     slots
         .iter()
@@ -3242,5 +3246,19 @@ mod tests {
         assert_eq!(screen.sections[0].buttons.len(), 1);
         assert!(screen.menu_actions.is_empty());
         assert!(screen.buttons.is_empty());
+    }
+
+    #[test]
+    fn reordering_rejects_duplicate_and_zero_slots() {
+        assert!(reordering(&[1, 1, 2]).is_empty());
+        assert!(reordering(&[0, 1, 2]).is_empty());
+        assert_eq!(
+            reordering(&[3, 1, 2]),
+            vec![
+                Move { from: 3, to: 1 },
+                Move { from: 1, to: 2 },
+                Move { from: 2, to: 3 },
+            ]
+        );
     }
 }

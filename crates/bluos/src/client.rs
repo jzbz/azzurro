@@ -1247,6 +1247,19 @@ impl Client {
             return Ok(());
         }
 
+        let mut sources: Vec<u32> = moves.iter().map(|m| m.from).collect();
+        let mut targets: Vec<u32> = moves.iter().map(|m| m.to).collect();
+        sources.sort_unstable();
+        targets.sort_unstable();
+        if sources.first().is_some_and(|&s| s == 0)
+            || sources.windows(2).any(|w| w[0] == w[1])
+            || sources != targets
+        {
+            return Err(Error::Refused(
+                "preset reorder moves must be a bijection of distinct positive slots".into(),
+            ));
+        }
+
         // By hand, like the settings write above, and for the same reason:
         // this is the second and last JSON this crate sends, and it is a list
         // of pairs of numbers.
@@ -2483,5 +2496,42 @@ mod tests {
                 "GET /wifi HTTP/1.1".to_owned(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn reorder_presets_refuses_non_bijective_and_zero_moves() {
+        let client = Client::new(DeviceId::new(std::net::Ipv4Addr::LOCALHOST, 11000)).unwrap();
+        // Single overwrite move is not a bijection (slot 2 is overwritten without moving).
+        let err = client
+            .reorder_presets(1, &[crate::screen::Move { from: 1, to: 2 }])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Refused(_)));
+
+        // Duplicate source/target moves are refused.
+        let err = client
+            .reorder_presets(
+                1,
+                &[
+                    crate::screen::Move { from: 1, to: 1 },
+                    crate::screen::Move { from: 1, to: 1 },
+                ],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Refused(_)));
+
+        // Zero slot is refused.
+        let err = client
+            .reorder_presets(
+                1,
+                &[
+                    crate::screen::Move { from: 0, to: 1 },
+                    crate::screen::Move { from: 1, to: 0 },
+                ],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Refused(_)));
     }
 }

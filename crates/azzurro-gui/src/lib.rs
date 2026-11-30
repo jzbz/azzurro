@@ -17775,12 +17775,17 @@ async fn run_commands(
                 if let Some((owner, prid)) = arranged.2 {
                     let slots: Vec<u32> =
                         arranged.1.iter().filter_map(|id| id.parse().ok()).collect();
+                    let mut sorted = slots.clone();
+                    sorted.sort_unstable();
+                    let valid_slots = slots.len() == arranged.1.len()
+                        && sorted.first().is_none_or(|&s| s > 0)
+                        && sorted.windows(2).all(|w| w[0] != w[1]);
                     let moves = bluos::screen::reordering(&slots);
 
                     // To the player the slots were read from, not whichever
                     // is selected now: the permutation only means anything
                     // against the list it was made from.
-                    let addressed = (slots.len() == arranged.1.len())
+                    let addressed = valid_slots
                         .then(|| backend.with_entry(owner, |e| e.client.clone()))
                         .flatten();
                     let Some(client) = addressed else {
