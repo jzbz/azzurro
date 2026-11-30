@@ -1487,6 +1487,13 @@ struct Entry {
     /// takes its transport and volume away rather than offering controls that
     /// quietly do nothing. Cleared when it comes back.
     upgrading: Option<Upgrading>,
+    /// Monotonic counter of firmware upgrade runs started for this entry, used
+    /// to ensure a stale watcher cannot clear a newer upgrade's state.
+    upgrade_gen: u64,
+    /// Generation of an upgrade currently starting or being watched, set as
+    /// soon as the user confirms so duplicate starts and `Forget` are refused
+    /// before the first `/SyncStatus` progress reading arrives.
+    upgrade_active: Option<u64>,
     /// What the window shows in the player list.
     view: Device,
     /// The last status the poller received, which is more than the list needs
@@ -1524,6 +1531,11 @@ struct Entry {
 }
 
 impl Entry {
+    /// Whether an upgrade has been confirmed and is starting or in progress.
+    fn upgrade_in_flight(&self) -> bool {
+        self.upgrading.is_some() || self.upgrade_active.is_some()
+    }
+
     /// Whether this player has answered anything in this run: a status, or
     /// its `/SyncStatus`. Neither is ever cleared, so once it has, it has.
     ///
@@ -2800,8 +2812,14 @@ fn silence_budget(start: Start) -> Duration {
 ///
 /// `start` says how the request that got here ended, which is what decides
 /// whether silence counts as the reboot. See [`Start`].
+#[cfg(test)]
 async fn follow_upgrade(backend: Backend, id: DeviceId, start: Start) {
+    follow_upgrade_gen(backend, id, start, None).await;
+}
+
+async fn follow_upgrade_gen(backend: Backend, id: DeviceId, start: Start, generation: Option<u64>) {
     let Some(client) = backend.with_entry(id, |e| e.client.clone()) else {
+        backend.clear_upgrade_gen(id, generation);
         return;
     };
 
@@ -2825,7 +2843,7 @@ async fn follow_upgrade(backend: Backend, id: DeviceId, start: Start) {
 
     loop {
         if started.elapsed() > UPGRADE_PATIENCE {
-            backend.clear_upgrade(id);
+            backend.clear_upgrade_gen(id, generation);
             say(
                 &backend.ui,
                 "Still updating after twenty minutes — check the player itself",
@@ -2839,7 +2857,7 @@ async fn follow_upgrade(backend: Backend, id: DeviceId, start: Start) {
                 upgraded = true;
                 backend.show_upgrade(id, &progress);
                 if progress.error {
-                    backend.clear_upgrade(id);
+                    backend.clear_upgrade_gen(id, generation);
                     say(&backend.ui, "The update failed — the player will say more");
                     return;
                 }
@@ -2857,7 +2875,7 @@ async fn follow_upgrade(backend: Backend, id: DeviceId, start: Start) {
                 // between them.
                 quiet_since = None;
                 if let Some(word) = upgrade_ended(upgraded, started.elapsed()) {
-                    backend.clear_upgrade(id);
+                    backend.clear_upgrade_gen(id, generation);
                     say(&backend.ui, word);
                     return;
                 }
@@ -2870,7 +2888,7 @@ async fn follow_upgrade(backend: Backend, id: DeviceId, start: Start) {
                     upgraded = true;
                 }
                 if since.elapsed() > silence_budget(start) {
-                    backend.clear_upgrade(id);
+                    backend.clear_upgrade_gen(id, generation);
                     // Only a player that was seen updating can be lost while
                     // updating. Where nothing was ever seen — the start went
                     // unanswered and so has everything since — the honest
@@ -5240,7 +5258,7 @@ impl Backend {
                 return false;
             };
             let name = called(&entry.view.name, id);
-            if entry.upgrading.is_some() {
+            if entry.upgrade_in_flight() {
                 Err(format!("Not forgotten: {name} is installing an update"))
             } else if entry.view.reachable {
                 Err(format!("Not forgotten: {name} is answering again"))
@@ -5875,6 +5893,8 @@ impl Backend {
                     poll: poll.clone(),
                     writes: Arc::default(),
                     upgrading: None,
+                    upgrade_gen: 0,
+                    upgrade_active: None,
                     view: Device {
                         id: id.to_string().into(),
                         name: name.unwrap_or(UNNAMED).into(),
@@ -6568,12 +6588,40 @@ impl Backend {
     /// until the next failed poll corrects it up to a backoff later. Whether
     /// a player is reachable is the poll's to say; this only takes down what
     /// [`Backend::show_upgrade`] put up.
+    /// Claim the player's upgrade slot synchronously on confirmation, returning
+    /// its generation token or `None` if an upgrade is already starting or in
+    /// progress.
+    fn begin_upgrade(&self, id: DeviceId) -> Option<u64> {
+        let mut registry = self.registry.lock().unwrap();
+        let entry = registry.get_mut(&id)?;
+        if entry.upgrade_in_flight() {
+            return None;
+        }
+        entry.upgrade_gen = entry.upgrade_gen.wrapping_add(1).max(1);
+        let generation = entry.upgrade_gen;
+        entry.upgrade_active = Some(generation);
+        Some(generation)
+    }
+
+    #[cfg(test)]
     fn clear_upgrade(&self, id: DeviceId) {
+        self.clear_upgrade_gen(id, None);
+    }
+
+    fn clear_upgrade_gen(&self, id: DeviceId, generation: Option<u64>) {
         let was_upgrading = {
             let mut registry = self.registry.lock().unwrap();
-            registry
-                .get_mut(&id)
-                .is_some_and(|entry| entry.upgrading.take().is_some())
+            let Some(entry) = registry.get_mut(&id) else {
+                return;
+            };
+            if let Some(expected) = generation
+                && entry.upgrade_active != Some(expected)
+                && entry.upgrade_gen != expected
+            {
+                return;
+            }
+            entry.upgrade_active = None;
+            entry.upgrading.take().is_some()
         };
         if !was_upgrading {
             return;
@@ -13955,7 +14003,7 @@ async fn run_commands(
                 // that will be refused is a worse experience than not being
                 // asked.
                 if backend
-                    .with_entry(id, |e| e.upgrading.is_some())
+                    .with_entry(id, Entry::upgrade_in_flight)
                     .unwrap_or(false)
                 {
                     say(&backend.ui, "That player is already installing an update");
@@ -13990,6 +14038,10 @@ async fn run_commands(
                     );
                     continue;
                 }
+                let Some(generation) = backend.begin_upgrade(id) else {
+                    say(&backend.ui, "That player is already installing an update");
+                    continue;
+                };
                 let backend = backend.clone();
                 tokio::spawn(async move {
                     // Checked again before anything is sent: the answer that
@@ -14003,6 +14055,7 @@ async fn run_commands(
                     let (client, member) = match ask_about_firmware(&backend, id).await {
                         Ok((client, member, _)) => (client, member),
                         Err(e) => {
+                            backend.clear_upgrade_gen(id, Some(generation));
                             say(&backend.ui, format!("could not start the update: {e}"));
                             return;
                         }
@@ -14010,7 +14063,13 @@ async fn run_commands(
                     match client.start_upgrade_for(member).await {
                         Ok(()) => {
                             say(&backend.ui, "Update started — leave the player powered on");
-                            follow_upgrade(backend.clone(), id, Start::Acknowledged).await;
+                            follow_upgrade_gen(
+                                backend.clone(),
+                                id,
+                                Start::Acknowledged,
+                                Some(generation),
+                            )
+                            .await;
                         }
                         // A player that has begun rewriting its flash stops
                         // answering mid-request, so a request that got no
@@ -14025,9 +14084,18 @@ async fn run_commands(
                                 &backend.ui,
                                 "The player stopped answering — checking whether it started",
                             );
-                            follow_upgrade(backend.clone(), id, Start::Unanswered).await;
+                            follow_upgrade_gen(
+                                backend.clone(),
+                                id,
+                                Start::Unanswered,
+                                Some(generation),
+                            )
+                            .await;
                         }
-                        Err(e) => say(&backend.ui, format!("could not start the update: {e}")),
+                        Err(e) => {
+                            backend.clear_upgrade_gen(id, Some(generation));
+                            say(&backend.ui, format!("could not start the update: {e}"));
+                        }
                     }
                 });
                 continue;
@@ -22995,6 +23063,8 @@ mod tests {
                 poll: Arc::default(),
                 writes: Arc::default(),
                 upgrading: None,
+                upgrade_gen: 0,
+                upgrade_active: None,
                 view: Device::default(),
                 status: None,
                 status_at: None,
@@ -23168,6 +23238,8 @@ mod selection_tests {
                 poll: Arc::default(),
                 writes: Arc::default(),
                 upgrading: None,
+                upgrade_gen: 0,
+                upgrade_active: None,
                 view: Device {
                     reachable: true,
                     ..Default::default()
@@ -23196,6 +23268,8 @@ mod selection_tests {
                 poll: Arc::default(),
                 writes: Arc::default(),
                 upgrading: None,
+                upgrade_gen: 0,
+                upgrade_active: None,
                 view: Device {
                     id: id.to_string().into(),
                     name: UNNAMED.into(),
@@ -23418,6 +23492,8 @@ mod selection_tests {
             poll: Arc::default(),
             writes: Arc::default(),
             upgrading: None,
+            upgrade_gen: 0,
+            upgrade_active: None,
             view: Device::default(),
             status: None,
             status_at: None,
@@ -27506,6 +27582,8 @@ mod selection_tests {
                 poll: Arc::default(),
                 writes: Arc::default(),
                 upgrading: None,
+                upgrade_gen: 0,
+                upgrade_active: None,
                 view: Device::default(),
                 status: None,
                 status_at: None,
@@ -32078,6 +32156,61 @@ mod selection_tests {
 
         let mut registry = backend.registry.lock().unwrap();
         backend.retire(&mut registry, new_id);
+    }
+
+    /// Confirming a firmware upgrade must immediately mark the player as
+    /// upgrading so a second confirmation cannot fire a duplicate
+    /// `upgrade=this` request and `forget` cannot retire the player while the
+    /// start request is in flight.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn upgrade_confirmation_blocks_duplicate_start_and_forget_while_starting() {
+        let (backend, first, _second) = two_players().await;
+        first.serve("/upgrade", UPGRADE_WAITING);
+        first.delay("/upgrade", Duration::from_millis(300));
+        choose(&backend, &first).await;
+
+        let _ = backend.commands.send(Command::UpgradeAsk(first.id()));
+        let _ = backend.commands.send(Command::UpgradeAnswer(true));
+        // Second ask+confirm while the first start request is still in flight.
+        let _ = backend.commands.send(Command::UpgradeAsk(first.id()));
+        let _ = backend.commands.send(Command::UpgradeAnswer(true));
+
+        // Wait until the first upgrade check hits the player, then try to
+        // forget the player while the upgrade start is still in flight.
+        until("the upgrade start reaches /upgrade", || {
+            asked(&first, "/upgrade") >= 1
+        })
+        .await;
+        backend.update(first.id(), |view| view.reachable = false);
+        assert!(
+            !backend.forget(first.id()),
+            "forget must refuse to retire a player whose upgrade confirmation is already in flight"
+        );
+
+        // Wait for the delayed check + start round-trips to complete.
+        until("upgrade=this is sent", || upgrade_started(&first)).await;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let starts = first
+            .asked()
+            .iter()
+            .filter(|seen| seen.starts_with("/upgrade?") && seen.contains("upgrade=this"))
+            .count();
+        assert_eq!(
+            starts, 1,
+            "duplicate confirmation must not trigger a second upgrade=this request"
+        );
+
+        // A stale watcher generation must not clear a newer upgrade run.
+        let active_gen = backend
+            .with_entry(first.id(), |e| e.upgrade_gen)
+            .expect("player tracked");
+        backend.clear_upgrade_gen(first.id(), Some(active_gen + 99));
+        assert!(
+            backend
+                .with_entry(first.id(), Entry::upgrade_in_flight)
+                .unwrap_or(false),
+            "a mismatched generation must not clear an active upgrade"
+        );
     }
 }
 

@@ -1057,6 +1057,8 @@ mod tests {
                 poll: Arc::default(),
                 writes: Arc::default(),
                 upgrading: None,
+                upgrade_gen: 0,
+                upgrade_active: None,
                 view: crate::Device {
                     reachable: true,
                     ..Default::default()
