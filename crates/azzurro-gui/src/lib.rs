@@ -13404,6 +13404,40 @@ fn hear(backend: &Backend, id: DeviceId, status: &mut bluos::Status) -> Option<(
 /// they are gathered and not used. Kept rather than gated so the signature and
 /// the body read the same on every platform; the caller should not have to
 /// know which one it is compiling for.
+/// Background tasks owned by one player's poll loop: at most one in flight per
+/// slot, with any superseded task aborted on replacement and all remaining
+/// tasks aborted when the poll loop stops.
+#[derive(Default)]
+struct FollowTasks {
+    sync: Option<tokio::task::AbortHandle>,
+    card_cover: Option<tokio::task::AbortHandle>,
+    cover: Option<tokio::task::AbortHandle>,
+    queue: Option<tokio::task::AbortHandle>,
+}
+
+impl FollowTasks {
+    fn replace(slot: &mut Option<tokio::task::AbortHandle>, handle: tokio::task::AbortHandle) {
+        if let Some(prev) = slot.replace(handle) {
+            prev.abort();
+        }
+    }
+}
+
+impl Drop for FollowTasks {
+    fn drop(&mut self) {
+        for slot in [
+            &mut self.sync,
+            &mut self.card_cover,
+            &mut self.cover,
+            &mut self.queue,
+        ] {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 async fn follow(backend: Backend, id: DeviceId, mpris_index: usize) {
     let Some((client, poll)) = backend.with_entry(id, |e| (e.client.clone(), e.poll.clone()))
@@ -13474,6 +13508,7 @@ async fn follow_entry(
     let mut watch = client.watch();
     let mut backoff = Duration::from_secs(1);
     let mut unreadable = 0u32;
+    let mut tasks = FollowTasks::default();
 
     loop {
         // A retired player is one that is answering somewhere else now, and
@@ -13577,9 +13612,13 @@ async fn follow_entry(
                 if regrouped {
                     let backend = backend.clone();
                     let client = client.clone();
-                    tokio::spawn(async move {
-                        read_sync(&backend, id, &client).await;
-                    });
+                    FollowTasks::replace(
+                        &mut tasks.sync,
+                        tokio::spawn(async move {
+                            read_sync(&backend, id, &client).await;
+                        })
+                        .abort_handle(),
+                    );
                 }
 
                 // Resolved here rather than at draw time: the path is relative
@@ -13600,10 +13639,16 @@ async fn follow_entry(
                     // Every player gets the small one: the sidebar draws a
                     // cover per row, so art matters for the rooms nobody is
                     // looking at as much as for the one they are.
-                    tokio::spawn(load_card_cover(backend.clone(), id));
+                    FollowTasks::replace(
+                        &mut tasks.card_cover,
+                        tokio::spawn(load_card_cover(backend.clone(), id)).abort_handle(),
+                    );
 
                     if backend.is_selected(id) {
-                        tokio::spawn(load_cover(backend.clone(), id));
+                        FollowTasks::replace(
+                            &mut tasks.cover,
+                            tokio::spawn(load_cover(backend.clone(), id)).abort_handle(),
+                        );
                     }
                 }
 
@@ -13631,7 +13676,10 @@ async fn follow_entry(
 
                 if backend.is_selected(id) {
                     if queue_replaced {
-                        tokio::spawn(fetch_queue(backend.clone(), id));
+                        FollowTasks::replace(
+                            &mut tasks.queue,
+                            tokio::spawn(fetch_queue(backend.clone(), id)).abort_handle(),
+                        );
                     } else {
                         // Same queue, but the cursor may have moved to the next
                         // track.
@@ -31736,6 +31784,101 @@ mod selection_tests {
             .await
             .expect("follow_entry must exit promptly when retired during stalled initial read_sync")
             .expect("follow_entry task should not panic");
+    }
+
+    /// Superseded `/SyncStatus` reads spawned by `follow_entry` must be aborted
+    /// when a newer `syncStat` arrives and when the player is retired, rather
+    /// than accumulating unbounded detached tasks.
+    #[tokio::test]
+    async fn follow_aborts_superseded_sync_reads_and_cleans_up_on_retire() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let status_seq = Arc::new(AtomicUsize::new(0));
+        let sync_seen = Arc::new(AtomicUsize::new(0));
+        let stalled_in_flight = Arc::new(AtomicUsize::new(0));
+        let max_stalled = Arc::new(AtomicUsize::new(0));
+
+        let srv_status = status_seq.clone();
+        let srv_sync_seen = sync_seen.clone();
+        let srv_in_flight = stalled_in_flight.clone();
+        let srv_max = max_stalled.clone();
+        let _server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let srv_status = srv_status.clone();
+                let srv_sync_seen = srv_sync_seen.clone();
+                let srv_in_flight = srv_in_flight.clone();
+                let srv_max = srv_max.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("GET /Status") {
+                        let seq = srv_status.fetch_add(1, Ordering::SeqCst) + 1;
+                        let body = format!(
+                            r#"<status etag="e{seq}"><state>play</state><syncStat>s{seq}</syncStat></status>"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("GET /SyncStatus") {
+                        let idx = srv_sync_seen.fetch_add(1, Ordering::SeqCst);
+                        if idx == 0 {
+                            let body = r#"<SyncStatus etag="s0" id="127.0.0.1:11000" mac="aa:bb:cc:dd:ee:01" name="Flood" model="NODE"/>"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        } else {
+                            let cur = srv_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            srv_max.fetch_max(cur, Ordering::SeqCst);
+                            // Hold open until the client aborts and closes the socket.
+                            let mut drain = [0u8; 16];
+                            let _ = stream.read(&mut drain).await;
+                            srv_in_flight.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let (backend, _rx) = backend(&http);
+        let id = DeviceId::new(std::net::Ipv4Addr::LOCALHOST, addr.port());
+        backend.track(id, &http, Some("Flood"), None);
+
+        until("several stalled /SyncStatus reads are triggered", || {
+            sync_seen.load(Ordering::SeqCst) >= 4
+        })
+        .await;
+        // Give any aborted socket EOF a moment to settle.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            stalled_in_flight.load(Ordering::SeqCst) <= 1,
+            "superseded /SyncStatus reads accumulated instead of aborting (in_flight={}, max={})",
+            stalled_in_flight.load(Ordering::SeqCst),
+            max_stalled.load(Ordering::SeqCst),
+        );
+
+        {
+            let mut registry = backend.registry.lock().unwrap();
+            backend.retire(&mut registry, id);
+        }
+        until(
+            "retiring the player aborts any remaining /SyncStatus task",
+            || stalled_in_flight.load(Ordering::SeqCst) == 0,
+        )
+        .await;
     }
 }
 
