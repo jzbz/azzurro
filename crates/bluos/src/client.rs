@@ -55,6 +55,15 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// are different limits: a body that never ends still costs a gigabyte before
 /// a ten-second timeout fires on a fast link, and the status poll — which
 /// waits up to 115 seconds by design — costs proportionally more, on repeat,
+/// for every player adopted.
+///
+/// A hundredfold headroom over anything a real player sends. Measured on an
+/// Bluesound Powernode at schema 35: `/Status` 1.2 KB, `/ui/Home` 15.4 KB, the
+/// library's Albums page 30.8 KB, and its Songs page — the largest document
+/// observed anywhere — 39.9 KB. Long lists page rather than growing, so the
+/// ceiling is a property of the document rather than of the library behind it.
+const MAX_BODY: usize = 4 * 1024 * 1024;
+
 /// What a player answers on `/SyncStatus`, which is not always a status.
 ///
 /// A firmware upgrade replaces the root element, so a reader that expects only
@@ -66,15 +75,6 @@ pub enum Sync {
     /// reboot before it is.
     Upgrading(crate::upgrade::Progress),
 }
-
-/// for every player adopted.
-///
-/// A hundredfold headroom over anything a real player sends. Measured on an
-/// Bluesound Powernode at schema 35: `/Status` 1.2 KB, `/ui/Home` 15.4 KB, the
-/// library's Albums page 30.8 KB, and its Songs page — the largest document
-/// observed anywhere — 39.9 KB. Long lists page rather than growing, so the
-/// ceiling is a property of the document rather than of the library behind it.
-const MAX_BODY: usize = 4 * 1024 * 1024;
 
 /// Everything a form field may not carry raw. A share's name is a UNC path —
 /// `\\192.168.1.100\media\music` — so the backslashes matter as much as the
@@ -998,14 +998,13 @@ impl Client {
         Ok(crate::reports::diagnostics(&body))
     }
 
-    /// Send a path the player itself supplied, and discard the answer.
+    /// Run an action, and hand back the question if the player asks one.
     ///
     /// This is how a `player-link` action is carried out: the screen document
     /// gives a complete URL — `/Play?url=Capture%3Ahw%3A…` — and the client's
     /// whole job is to fetch it. Deliberately generic, because the point of the
     /// server-driven screens is that the client does not know what the player
     /// will ask for next.
-    /// Run an action, and hand back the question if the player asks one.
     ///
     /// The body used to be dropped. It cannot be: a player-link that would
     /// discard something answers 200 with a [`Dialog`] *instead of* acting —
