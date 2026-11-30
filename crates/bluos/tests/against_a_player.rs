@@ -238,7 +238,15 @@ async fn a_route_the_player_does_not_have_is_an_error() {
     player.forget("/Alarms");
     let client = client_for(&player).await;
 
-    assert!(client.alarms().await.is_err());
+    let err = client.alarms().await.unwrap_err();
+    assert!(
+        matches!(err, bluos::Error::Http { .. }),
+        "expected HTTP error, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("404"),
+        "expected 404 in error display, got {err}"
+    );
 }
 
 /// A settings page id is encoded on the way out, whatever is in it. Ids come
