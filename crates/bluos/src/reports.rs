@@ -194,16 +194,20 @@ pub fn diagnostics(html: &str) -> Vec<(String, String)> {
 
     while let Some(at) = rest.find("ui-block-a\">") {
         rest = &rest[at + "ui-block-a\">".len()..];
-        let Some(label) = rest.find("</div>").map(|end| &rest[..end]) else {
+        let Some(label_end) = rest.find("</div>") else {
             break;
         };
+        let label = &rest[..label_end];
+        rest = &rest[label_end + "</div>".len()..];
         let Some(after) = rest.find("ui-block-b\">") else {
             break;
         };
         rest = &rest[after + "ui-block-b\">".len()..];
-        let Some(value) = rest.find("</div>").map(|end| &rest[..end]) else {
+        let Some(value_end) = rest.find("</div>") else {
             break;
         };
+        let value = &rest[..value_end];
+        rest = &rest[value_end + "</div>".len()..];
 
         let label = strip_tags(label);
         let value = strip_tags(value);
@@ -450,5 +454,25 @@ mod tests {
     fn strips_markup_and_collapses_space() {
         assert_eq!(strip_tags("  a   <b>bold</b>  b\n"), "a bold b");
         assert_eq!(strip_tags("<span/>"), "");
+    }
+
+    #[test]
+    fn repeated_unclosed_blocks_do_not_amplify_output() {
+        // Without advancing past `</div>`, repeating `ui-block-a">` and
+        // `ui-block-b">` before a single closing `</div>` re-scanned the same
+        // suffix quadratically.
+        let mut crafted = String::new();
+        for _ in 0..200 {
+            crafted.push_str(r#"ui-block-a">A ui-block-b">B "#);
+        }
+        crafted.push_str("</div></div>");
+
+        let pairs = diagnostics(&crafted);
+        let total_bytes: usize = pairs.iter().map(|(k, v)| k.len() + v.len()).sum();
+        assert!(
+            total_bytes <= crafted.len(),
+            "output ({total_bytes} bytes) must remain bounded by input ({} bytes)",
+            crafted.len()
+        );
     }
 }
