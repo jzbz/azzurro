@@ -4357,16 +4357,14 @@ async fn run(
         .connect_timeout(bluos::client::CONNECT_TIMEOUT)
         // A host written as a name is judged by what it resolves to, which the
         // redirect policy and `permitted` cannot see. See `artwork::Guarded`.
-        .dns_resolver(artwork::Guarded {
-            players: players.clone(),
-        })
+        .dns_resolver(artwork::Guarded)
         .redirect(reqwest::redirect::Policy::custom({
             let players = players.clone();
             move |attempt| {
                 if attempt.previous().len() >= artwork::MAX_HOPS {
                     return attempt.stop();
                 }
-                match artwork::allowed_by(&players, attempt.url()) {
+                match artwork::redirect_allowed(&players, attempt.previous(), attempt.url()) {
                     true => attempt.follow(),
                     false => attempt.stop(),
                 }

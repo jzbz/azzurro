@@ -232,39 +232,59 @@ pub fn allowed_by(players: &Players, url: &reqwest::Url) -> bool {
     }
 }
 
-/// Whether art may be fetched from this address, given the players adopted
-/// so far: the address rule in [`permitted`], with the players let through.
-pub fn address_allowed(players: &Players, addr: std::net::IpAddr) -> bool {
-    let addr = addr.to_canonical();
-    !(addr.is_loopback() || addr.is_unspecified() || is_private(addr))
-        || players.lock().unwrap().contains(&addr)
+/// Whether a redirect from `previous` to `next` may be followed.
+///
+/// A public destination (`permitted(next)`) is always allowed here — DNS names
+/// are still restricted to public addresses by [`Guarded`]. A redirect onto an
+/// adopted player's private IP is allowed only when the original request in
+/// `previous` already targeted that exact same literal player IP (for example,
+/// a player's `/Artwork` on port 11000 redirecting to its own library service
+/// on another port). A remote CDN or a different player cannot redirect onto a
+/// speaker.
+pub fn redirect_allowed(players: &Players, previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
+    if next.as_str().len() > MAX_URL || !matches!(next.scheme(), "http" | "https") {
+        return false;
+    }
+    if permitted(next) {
+        return true;
+    }
+    let Some(next_addr) = next.host_str().and_then(literal_address) else {
+        return false;
+    };
+    let origin_addr = previous
+        .first()
+        .and_then(|u| u.host_str())
+        .and_then(literal_address);
+    origin_addr == Some(next_addr) && players.lock().unwrap().contains(&next_addr)
 }
 
-/// The artwork client's resolver: the system's, with what a name resolves to
-/// held to the same rule an address written into the URL is.
+/// Whether `addr` is globally routable (not loopback, unspecified, or private).
+pub fn is_public_address(addr: std::net::IpAddr) -> bool {
+    let addr = addr.to_canonical();
+    !(addr.is_loopback() || addr.is_unspecified() || is_private(addr))
+}
+
+/// The artwork client's resolver: the system's, restricting DNS names strictly
+/// to public addresses.
 ///
-/// [`permitted`] can only judge a host written as an address, and a player
-/// chooses its cover URLs outright — so without this, any name that resolves
-/// into loopback or private space (there are public wildcard domains that do
-/// exactly that for any address spelled into the name) reached what the
-/// address rule refuses, with no redirect needed. Judged here, at resolution,
-/// the address checked is the address dialled: there is no second lookup for
-/// the answer to change between.
+/// [`permitted`] can only judge a host written as an address, and cover URLs
+/// come from players and external CDNs. Allowing DNS names to resolve to
+/// adopted player IPs would let a remote server use a wildcard DNS record to
+/// probe or drive unauthenticated GET endpoints on local speakers. Adopted
+/// players are always addressed by literal IP (judged by [`allowed_by`] and
+/// [`redirect_allowed`]), so names never need to resolve into private space.
 ///
 /// Only names come through here; a URL that writes an address is never
 /// resolved, and is judged by [`allowed_by`].
-pub struct Guarded {
-    pub players: Players,
-}
+pub struct Guarded;
 
 impl reqwest::dns::Resolve for Guarded {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let players = self.players.clone();
         Box::pin(async move {
             let host = name.as_str();
             let kept: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, 0))
                 .await?
-                .filter(|found| address_allowed(&players, found.ip()))
+                .filter(|found| is_public_address(found.ip()))
                 .collect();
             if kept.is_empty() {
                 return Err(
@@ -1699,46 +1719,64 @@ mod tests {
 
     /// A name is judged by what it resolves to. `localhost` resolves to the
     /// loopback on every machine, with no network, which makes it the stand-in
-    /// for any name a player could point into this machine or the LAN.
+    /// for any name a player or remote CDN could point into this machine or the
+    /// LAN. Names are never exempted for adopted players: players are addressed
+    /// by literal IP, never DNS.
     #[tokio::test]
     async fn a_name_that_resolves_into_private_space_is_not_dialled() {
         use reqwest::dns::Resolve;
-        let players = Players::default();
-        let guarded = Guarded {
-            players: players.clone(),
-        };
         let name = |host: &str| host.parse::<reqwest::dns::Name>().unwrap();
 
         assert!(
-            guarded.resolve(name("localhost")).await.is_err(),
+            Guarded.resolve(name("localhost")).await.is_err(),
             "the loopback, reached by name"
         );
-
-        // Unless it is a player, as an address written out would be.
-        players.lock().unwrap().extend([
-            "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
-            "::1".parse().unwrap(),
-        ]);
-        let found: Vec<_> = guarded
-            .resolve(name("localhost"))
-            .await
-            .expect("a player's own address")
-            .collect();
-        assert!(!found.is_empty());
-        assert!(found.iter().all(|a| a.ip().is_loopback()));
     }
 
     #[test]
-    fn the_address_rule_lets_players_through_and_nothing_else_private() {
+    fn public_address_rejects_private_and_loopback() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert!(is_public_address(ip("151.101.1.1")), "a CDN");
+        assert!(!is_public_address(ip("127.0.0.1")));
+        assert!(!is_public_address(ip("::ffff:127.0.0.1")), "mapped");
+        assert!(!is_public_address(ip("192.168.1.1")));
+        assert!(!is_public_address(ip("192.168.1.155")));
+    }
+
+    #[test]
+    fn redirects_to_player_ips_require_same_literal_player_origin() {
         let players = Players::default();
         let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
-        assert!(address_allowed(&players, ip("151.101.1.1")), "a CDN");
-        assert!(!address_allowed(&players, ip("127.0.0.1")));
-        assert!(!address_allowed(&players, ip("::ffff:127.0.0.1")), "mapped");
-        assert!(!address_allowed(&players, ip("192.168.1.1")));
-        players.lock().unwrap().insert(ip("192.168.1.155"));
-        assert!(address_allowed(&players, ip("192.168.1.155")));
-        assert!(!address_allowed(&players, ip("192.168.1.1")));
+        players
+            .lock()
+            .unwrap()
+            .extend([ip("192.168.1.155"), ip("192.168.1.156")]);
+        let url = |s: &str| reqwest::Url::parse(s).unwrap();
+
+        // A remote CDN cannot redirect onto an adopted speaker.
+        assert!(!redirect_allowed(
+            &players,
+            &[url("https://cdn.example/cover.jpg")],
+            &url("http://192.168.1.155:11000/Volume?level=100"),
+        ));
+        // One adopted speaker cannot redirect onto another adopted speaker.
+        assert!(!redirect_allowed(
+            &players,
+            &[url("http://192.168.1.156:11000/Artwork?service=Local")],
+            &url("http://192.168.1.155:11000/Volume?level=100"),
+        ));
+        // A speaker redirecting to its own library port is still allowed.
+        assert!(redirect_allowed(
+            &players,
+            &[url("http://192.168.1.155:11000/Artwork?service=Local")],
+            &url("http://192.168.1.155:11080/library/cover.jpg"),
+        ));
+        // Public CDN-to-CDN redirects remain allowed.
+        assert!(redirect_allowed(
+            &players,
+            &[url("https://cdn.example/a.jpg")],
+            &url("https://images.example/b.jpg"),
+        ));
     }
 
     /// The decoded cache is bounded by pixels and keyed by URL, so a URL past
