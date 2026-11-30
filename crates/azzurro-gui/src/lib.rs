@@ -4841,7 +4841,7 @@ impl Backend {
     /// another port as well, which is not followed — and that is no worse
     /// than being unable to tell a box's zones apart.
     fn moved_here(&self, identity: &str, to: DeviceId) -> bool {
-        let (old, occupied, answered) = {
+        let (old, occupied, answered, was_upgrading) = {
             let mut registry = self.registry.lock().unwrap();
             let elsewhere: Vec<DeviceId> = registry
                 .iter()
@@ -4876,6 +4876,9 @@ impl Backend {
                     return false;
                 }
             };
+            let was_upgrading = registry
+                .get(&old)
+                .is_some_and(|entry| entry.upgrading.is_some() || entry.view.upgrading);
             // The address it left goes, and the art allow-list's entry for it
             // with the last row there, under this same guard; see `retire`.
             self.retire(&mut registry, old);
@@ -4904,18 +4907,17 @@ impl Backend {
             } else {
                 (false, false)
             };
-            (old, occupied, answered)
+            (old, occupied, answered, was_upgrading)
         };
         tracing::info!(%old, %to, "a player has changed address");
 
-        // The pane before the selection, so that a settings page or an alarm
-        // editor belonging to the address that has gone is not left up over a
-        // player the window no longer tracks. Its owner is a `DeviceId`, and
-        // that id is nobody now.
+        // The pane before the selection, so that any page belonging to the
+        // address that has gone is not left up over a player the window no
+        // longer tracks. Its owner is a `DeviceId`, and that id is nobody now.
         //
         // A Help page carrying an Install offer is the other half of the same
-        // job and is not covered by the owner check: a Help page belongs to
-        // nobody, so `Pane::owner` returns `None` for it, but the offer on it
+        // job and is not covered by `belongs_to`: a Help page belongs to
+        // nobody, so `belongs_to` returns `false` for it, but the offer on it
         // names a player by id and that id is nobody now. Repointed rather
         // than retired, because the check really is still this player's — the
         // same speaker in the same room, answering on a new address. Left
@@ -4924,9 +4926,9 @@ impl Backend {
         // selection arrived at the new id, and where the selection was on some
         // other player it would leave the row drawn and pressable, sending
         // `UpgradeAsk` for an address the registry no longer holds.
-        let (stranded, reoffered) = {
+        let (stranded, reoffered, unstood) = {
             let mut browsing = self.browsing.lock().unwrap();
-            let stranded = browsing.pane.owner() == Some(old);
+            let stranded = browsing.pane.belongs_to(old);
             if stranded {
                 browsing.show(Pane::Browse);
             }
@@ -4937,10 +4939,34 @@ impl Backend {
                 }
                 _ => false,
             };
-            (stranded, reoffered)
+            if let Some(entry) = browsing.highlighted.remove(&old) {
+                browsing.highlighted.entry(to).or_insert(entry);
+            }
+            let unstood = browsing.standing_in.is_some_and(|(at, _)| at == old);
+            if unstood {
+                browsing.standing_in = None;
+            }
+            (stranded, reoffered, unstood)
         };
+        {
+            let mut offer = self.update_offer.lock().unwrap();
+            if *offer == Some(old) {
+                *offer = Some(to);
+            }
+        }
+        {
+            let mut told = self.told_about_update.lock().unwrap();
+            if told.remove(&old) {
+                told.insert(to);
+            }
+        }
+        if was_upgrading {
+            self.publish_upgrade_strip(None);
+        }
         if stranded {
             self.publish_pane();
+        } else if unstood {
+            self.publish_browse();
         }
 
         // The address it used to be at is not a player any more, so it should
@@ -31918,6 +31944,78 @@ mod selection_tests {
             started.elapsed() < Duration::from_millis(200),
             "retirement must still wake wait_out immediately"
         );
+    }
+
+    /// Moving a player to a new address must retire or migrate all player-scoped
+    /// UI state (`Pane::EditPreset`/other `belongs_to` panes, `update_offer`,
+    /// `told_about_update`, `highlighted`, `standing_in`) just as `forget` does.
+    #[tokio::test]
+    async fn moved_here_cleans_or_migrates_player_scoped_state() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::new();
+        let (backend, _rx) = backend(&http);
+        let identity = identity_from_mac("00:11:22:33:44:77").unwrap();
+        let old = DeviceId::new(std::net::Ipv4Addr::new(127, 0, 0, 10), 11000);
+        let new = DeviceId::new(std::net::Ipv4Addr::new(127, 0, 0, 11), 11000);
+
+        add_row(&backend, old, &http, false);
+        backend
+            .registry
+            .lock()
+            .unwrap()
+            .get_mut(&old)
+            .unwrap()
+            .identity = Some(identity.clone());
+
+        {
+            let mut browsing = backend.browsing.lock().unwrap();
+            browsing.pane = Pane::EditPreset(Box::new(EditPresetPage {
+                device: old,
+                slot: 1,
+                preset: bluos::screen::Preset {
+                    name: "Jazz".to_owned(),
+                    url: None,
+                    image: None,
+                },
+            }));
+            browsing.highlighted.insert(old, ((0, 2), 7));
+            browsing.standing_in = Some((old, Unshown::Silent));
+        }
+        *backend.update_offer.lock().unwrap() = Some(old);
+        backend.told_about_update.lock().unwrap().insert(old);
+
+        backend.moved_here(&identity, new);
+
+        {
+            let browsing = backend.browsing.lock().unwrap();
+            assert!(
+                matches!(browsing.pane, Pane::Browse),
+                "a preset-editor pane belonging to the old address must be closed on move"
+            );
+            assert!(
+                !browsing.highlighted.contains_key(&old),
+                "highlighted map must not retain the retired address"
+            );
+            assert_eq!(
+                browsing.highlighted.get(&new),
+                Some(&((0, 2), 7)),
+                "highlighted entry should follow the moved player"
+            );
+            assert_eq!(
+                browsing.standing_in, None,
+                "standing_in for the retired address must be cleared on move"
+            );
+        }
+        assert_eq!(
+            *backend.update_offer.lock().unwrap(),
+            Some(new),
+            "pending update_offer must be repointed to the player's new address"
+        );
+        {
+            let told = backend.told_about_update.lock().unwrap();
+            assert!(!told.contains(&old));
+            assert!(told.contains(&new));
+        }
     }
 }
 
