@@ -5764,6 +5764,8 @@ impl Backend {
         identity: Option<String>,
         provenance: Provenance,
     ) {
+        let client = Client::with_http(id, http.clone());
+        let poll: Arc<Poll> = Arc::default();
         {
             let mut guard = self.registry.lock().unwrap();
             // A player serves its own art from its own address, which is on
@@ -5812,10 +5814,10 @@ impl Backend {
             guard.insert(
                 id,
                 Entry {
-                    client: Client::with_http(id, http.clone()),
+                    client: client.clone(),
                     identity,
                     provenance,
-                    poll: Arc::default(),
+                    poll: poll.clone(),
                     writes: Arc::default(),
                     upgrading: None,
                     view: Device {
@@ -5858,9 +5860,11 @@ impl Backend {
             // do everything selecting normally would.
             let _ = self.commands.send(Command::BrowseHome);
         }
-        tokio::spawn(follow(
+        tokio::spawn(follow_entry(
             self.clone(),
             id,
+            client,
+            poll,
             NEXT_MPRIS_INDEX.fetch_add(1, Ordering::Relaxed),
         ));
     }
@@ -13400,15 +13404,30 @@ fn hear(backend: &Backend, id: DeviceId, status: &mut bluos::Status) -> Option<(
 /// they are gathered and not used. Kept rather than gated so the signature and
 /// the body read the same on every platform; the caller should not have to
 /// know which one it is compiling for.
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(unused_variables, unused_assignments, unused_mut)
-)]
+#[cfg(test)]
 async fn follow(backend: Backend, id: DeviceId, mpris_index: usize) {
     let Some((client, poll)) = backend.with_entry(id, |e| (e.client.clone(), e.poll.clone()))
     else {
         return;
     };
+    follow_entry(backend, id, client, poll, mpris_index).await;
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(unused_variables, unused_assignments, unused_mut)
+)]
+async fn follow_entry(
+    backend: Backend,
+    id: DeviceId,
+    client: Client,
+    poll: Arc<Poll>,
+    mpris_index: usize,
+) {
+    if poll.retired() {
+        tracing::debug!(%id, "retired before poll started, stopping");
+        return;
+    }
 
     // The announcement already gave a name; /SyncStatus gives the authoritative
     // one, and MPRIS wants it before the bus name is claimed so the desktop
@@ -13424,7 +13443,16 @@ async fn follow(backend: Backend, id: DeviceId, mpris_index: usize) {
     // turn rather than at every status — but for a pane still calling this
     // player silent after the turn, which is asked once more; see below.
     let mut answering = false;
-    if let Some(sync) = read_sync(&backend, id, &client).await {
+    let initial = tokio::select! {
+        biased;
+        () = poll.gone.notified() => return,
+        sync = read_sync(&backend, id, &client) => sync,
+    };
+    if poll.retired() {
+        tracing::debug!(%id, "retired while initial sync was in flight, stopping");
+        return;
+    }
+    if let Some(sync) = initial {
         name = sync.name.clone();
         answering = true;
         backend.answering_again(id);
@@ -13463,6 +13491,10 @@ async fn follow(backend: Backend, id: DeviceId, mpris_index: usize) {
             () = poll.gone.notified() => continue,
             polled = watch.next() => polled,
         };
+        if poll.retired() {
+            tracing::debug!(%id, "retired while poll was in flight, stopping");
+            return;
+        }
 
         match polled {
             Ok(mut status) => {
@@ -31595,6 +31627,115 @@ mod selection_tests {
         set(kitchen, true, false);
         assert_eq!(said(), "No other players to group");
         assert!(grouping_all(&backend.registry.lock().unwrap(), den).is_none());
+    }
+
+    /// Oscillating a player's MAC between two addresses before the first poll
+    /// runs must not let the retired `follow` task rebind to the new entry's
+    /// unretired `Poll` and leave duplicate live pollers behind.
+    #[tokio::test]
+    async fn retired_follow_does_not_rebind_to_readopted_entry() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::new();
+        let player = Player::start().await;
+        // Match /Status's <syncStat> to /SyncStatus's etag so a single healthy
+        // poller issues exactly one initial /SyncStatus request.
+        player.serve(
+            "/SyncStatus",
+            r#"<SyncStatus etag="1" id="127.0.0.1:11000" mac="aa:bb:cc:dd:ee:ff" name="Oscillator" model="NODE"/>"#,
+        );
+        player.serve(
+            "/Status",
+            r#"<status etag="1"><state>stop</state><syncStat>1</syncStat></status>"#,
+        );
+        let id_a = player.id();
+        let id_b = DeviceId::new(std::net::Ipv4Addr::new(127, 0, 0, 2), id_a.port);
+        let identity = identity_from_mac("aa:bb:cc:dd:ee:ff").unwrap();
+        let (backend, _rx) = backend(&http);
+
+        // Three synchronous track/move steps (the exact body of `adopt` after
+        // `is_local`) before any spawned `follow` task is polled:
+        // A (poll_1) -> B (retires poll_1, poll_2) -> A (retires poll_2, poll_3).
+        backend.track_as(
+            id_a,
+            &http,
+            Some("Oscillator"),
+            None,
+            Some(identity.clone()),
+            Provenance::Settled,
+        );
+        backend.moved_here(&identity, id_b);
+        backend.track_as(
+            id_b,
+            &http,
+            Some("Oscillator"),
+            None,
+            Some(identity.clone()),
+            Provenance::Settled,
+        );
+        backend.moved_here(&identity, id_a);
+        backend.track_as(
+            id_a,
+            &http,
+            Some("Oscillator"),
+            None,
+            Some(identity),
+            Provenance::Settled,
+        );
+
+        until("the live poller reads /SyncStatus", || {
+            asked(&player, "/SyncStatus") >= 1
+        })
+        .await;
+        // Let any duplicate `follow` task spawned for the retired first entry
+        // reach `/SyncStatus` as well.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            asked(&player, "/SyncStatus"),
+            1,
+            "the retired follow task must not rebind to the newly adopted entry's Poll"
+        );
+
+        // Retire the live entry so background tasks clean up.
+        let mut registry = backend.registry.lock().unwrap();
+        backend.retire(&mut registry, id_a);
+    }
+
+    /// Retiring a player while its initial `/SyncStatus` request is stalled
+    /// stops `follow_entry` immediately instead of waiting out the request
+    /// timeout.
+    #[tokio::test]
+    async fn retired_follow_exits_while_initial_sync_is_stalled() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept connections and hold them open silently without replying.
+        let _sink = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let (backend, _rx) = backend(&http);
+        let id = DeviceId::new(std::net::Ipv4Addr::LOCALHOST, addr.port());
+        let client = Client::with_http(id, http.clone());
+        let poll: Arc<Poll> = Arc::default();
+        let handle = tokio::spawn(follow_entry(
+            backend.clone(),
+            id,
+            client,
+            poll.clone(),
+            NEXT_MPRIS_INDEX.fetch_add(1, Ordering::Relaxed),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        poll.retire();
+
+        tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("follow_entry must exit promptly when retired during stalled initial read_sync")
+            .expect("follow_entry task should not panic");
     }
 }
 
