@@ -12607,6 +12607,7 @@ async fn load_card_cover(
         return;
     }
 
+    #[cfg(target_os = "linux")]
     let has_pixels = pixels.is_some();
     let changed = {
         let mut registry = backend.registry.lock().unwrap();
