@@ -5,8 +5,7 @@
 //! is worth leaving running rather than sweeping once at startup — a player
 //! that was powered off when the app opened will announce itself when it wakes.
 
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -253,7 +252,7 @@ impl Discovery {
             .iter()
             .map(|s| Duration::from_secs(*s) + jitter())
             .collect();
-        let mut seen: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
+        let mut seen = Seen::default();
 
         loop {
             let elapsed = start.elapsed();
@@ -309,43 +308,49 @@ impl Discovery {
     }
 }
 
+/// Node ids seen during one discovery sweep, with separate [`MAX_SEEN`] caps
+/// for usable players and unusable announcements so a flood of zero-record or
+/// non-player packets cannot exhaust the budget for real players.
+#[derive(Default)]
+struct Seen {
+    usable: BTreeSet<Vec<u8>>,
+    unusable: BTreeSet<Vec<u8>>,
+}
+
 /// Whether this announcement is one the caller has not already been given.
 ///
-/// `seen` is keyed by node id and holds whether what was handed over for it was
-/// *usable* — carried a control API, the only kind of announcement a caller can
-/// do anything with. That second piece is the point: LSDP is an unauthenticated
-/// broadcast, so the first announcement bearing a node id is not necessarily
-/// that node's own, and a forged or partial one used to claim the id and
-/// suppress the player's real answer for the rest of the sweep. Only a usable
-/// announcement settles an id now. An unusable one is still handed over once,
-/// since deciding for the caller what is worth seeing is not this function's
-/// job, but a usable one after it is handed over too.
+/// `seen` tracks usable player announcements (those carrying a control API)
+/// separately from unusable ones. Only a usable announcement settles an id:
+/// an unusable one is still handed over once so callers decide what to keep,
+/// and a subsequent usable announcement for the same id promotes it into
+/// `usable` and is handed over too.
 ///
-/// The table is bounded: every new id is a new entry, and a node id is
-/// whatever bytes the sender chose, so a segment flooding announcements with
-/// fresh ids would otherwise grow it for the whole of the sweep. Past
-/// [`MAX_SEEN`] a new id is not handed over; one already seen still settles.
-fn worth_handing_over(seen: &mut BTreeMap<Vec<u8>, bool>, announce: &Announce) -> bool {
-    let usable = announce.player().is_some();
-    let full = seen.len() >= MAX_SEEN;
-    match seen.entry(announce.node_id.clone()) {
-        Entry::Vacant(_) if full => {
-            tracing::debug!("not handing over another node id: {MAX_SEEN} seen this sweep");
-            false
+/// Both sets are independently bounded by [`MAX_SEEN`], so a flood of invented
+/// zero-record or non-player node ids cannot evict or block real players.
+fn worth_handing_over(seen: &mut Seen, announce: &Announce) -> bool {
+    if announce.player().is_some() {
+        if seen.usable.contains(&announce.node_id) {
+            return false;
         }
-        Entry::Vacant(slot) => {
-            slot.insert(usable);
-            true
+        if seen.usable.len() >= MAX_SEEN {
+            tracing::debug!("not handing over another player id: {MAX_SEEN} seen this sweep");
+            return false;
         }
-        Entry::Occupied(mut slot) => {
-            let settled = *slot.get();
-            if usable && !settled {
-                slot.insert(true);
-                true
-            } else {
-                false
-            }
+        seen.unusable.remove(&announce.node_id);
+        seen.usable.insert(announce.node_id.clone());
+        true
+    } else {
+        if seen.usable.contains(&announce.node_id) || seen.unusable.contains(&announce.node_id) {
+            return false;
         }
+        if seen.unusable.len() >= MAX_SEEN {
+            tracing::debug!(
+                "not handing over another unusable node id: {MAX_SEEN} seen this sweep"
+            );
+            return false;
+        }
+        seen.unusable.insert(announce.node_id.clone());
+        true
     }
 }
 
@@ -563,7 +568,7 @@ mod tests {
                 .iter()
                 .map(|class| Record {
                     class: *class,
-                    txt: BTreeMap::new(),
+                    txt: std::collections::BTreeMap::new(),
                 })
                 .collect(),
         }
@@ -571,7 +576,7 @@ mod tests {
 
     #[test]
     fn a_player_answering_every_broadcast_is_still_one_player() {
-        let mut seen = BTreeMap::new();
+        let mut seen = Seen::default();
         let powernode = announce(b"node", &[(0, 1)]);
 
         assert!(worth_handing_over(&mut seen, &powernode));
@@ -581,7 +586,7 @@ mod tests {
 
     #[test]
     fn an_unusable_announcement_does_not_settle_a_node() {
-        let mut seen = BTreeMap::new();
+        let mut seen = Seen::default();
         // Anyone on the segment can send this: the player's node id, and no
         // control API to reach it by. It arrives first because the forger is
         // not waiting for a broadcast.
@@ -597,11 +602,11 @@ mod tests {
         assert!(!worth_handing_over(&mut seen, &forged));
     }
 
-    /// A flood of invented node ids stops growing the table at its ceiling,
-    /// and an id already in it still settles past that.
+    /// A flood of invented node ids stops growing each table at its ceiling,
+    /// and a flood of unusable announcements cannot blind real players.
     #[test]
     fn a_flood_of_node_ids_is_bounded() {
-        let mut seen = BTreeMap::new();
+        let mut seen = Seen::default();
         let forged = announce(b"node", &[(0, 4)]);
         assert!(worth_handing_over(&mut seen, &forged));
         for i in 1..MAX_SEEN as u32 {
@@ -610,17 +615,38 @@ mod tests {
                 &announce(&i.to_be_bytes(), &[(0, 1)])
             ));
         }
-        assert_eq!(seen.len(), MAX_SEEN);
-
-        let newcomer = announce(b"one more", &[(0, 1)]);
-        assert!(!worth_handing_over(&mut seen, &newcomer));
-        assert_eq!(seen.len(), MAX_SEEN);
+        assert_eq!(seen.usable.len(), MAX_SEEN - 1);
 
         let real = announce(b"node", &[(0, 1)]);
         assert!(
             worth_handing_over(&mut seen, &real),
-            "already seen, so it settles"
+            "previously seen unusable id still settles into usable"
         );
+        assert_eq!(seen.usable.len(), MAX_SEEN);
+        assert!(!seen.unusable.contains(b"node".as_slice()));
+
+        let newcomer = announce(b"one more", &[(0, 1)]);
+        assert!(!worth_handing_over(&mut seen, &newcomer));
+        assert_eq!(seen.usable.len(), MAX_SEEN);
+    }
+
+    #[test]
+    fn flood_of_unusable_announcements_does_not_blind_real_players() {
+        let mut seen = Seen::default();
+        for i in 0..(MAX_SEEN as u32 + 100) {
+            let classes: &[(u8, u8)] = if i % 2 == 0 { &[] } else { &[(0, 4)] };
+            let handed = worth_handing_over(&mut seen, &announce(&i.to_be_bytes(), classes));
+            assert_eq!(handed, (i as usize) < MAX_SEEN);
+        }
+        assert_eq!(seen.unusable.len(), MAX_SEEN);
+        assert!(seen.usable.is_empty());
+
+        let player = announce(b"real-player", &[(0, 1)]);
+        assert!(
+            worth_handing_over(&mut seen, &player),
+            "unusable flood must not block real players"
+        );
+        assert_eq!(seen.usable.len(), 1);
     }
 
     #[test]
