@@ -220,7 +220,7 @@ const MAX_URL: usize = 4096;
 /// this adds the players themselves, whose own addresses are exactly the
 /// private space that rule refuses.
 pub fn allowed_by(players: &Players, url: &reqwest::Url) -> bool {
-    if url.as_str().len() > MAX_URL {
+    if url.as_str().len() > MAX_URL || !matches!(url.scheme(), "http" | "https") {
         return false;
     }
     if permitted(url) {
@@ -1795,6 +1795,25 @@ mod tests {
             &players,
             &[url("https://cdn.example/a.jpg")],
             &url("https://images.example/b.jpg"),
+        ));
+    }
+
+    #[test]
+    fn allowed_by_rejects_non_http_schemes_even_for_adopted_player_ips() {
+        let players = Players::default();
+        players
+            .lock()
+            .unwrap()
+            .insert("192.168.1.155".parse().unwrap());
+        let url = |s: &str| reqwest::Url::parse(s).unwrap();
+
+        assert!(allowed_by(&players, &url("http://192.168.1.155:11000/Art")));
+        assert!(allowed_by(&players, &url("https://192.168.1.155/Art")));
+        assert!(!allowed_by(&players, &url("ftp://192.168.1.155/Art")));
+        assert!(!allowed_by(&players, &url("smb://192.168.1.155/share")));
+        assert!(!allowed_by(
+            &players,
+            &url("file://192.168.1.155/etc/passwd")
         ));
     }
 
