@@ -17655,9 +17655,13 @@ async fn run_commands(
                     .with_entry(id, |e| e.status.as_ref().and_then(|s| s.repeat))
                     .flatten()
                     .unwrap_or(2);
-                // 0 all -> 1 one -> 2 off -> 0 all. Cycling by value order
-                // works out to the order the official controller uses.
-                let next = Repeat::from_status((current + 1) % 3);
+                // 0 all -> 1 one -> 2 off -> 0 all. Matching the parsed enum
+                // avoids `u8` addition overflow when a player reports 255.
+                let next = match Repeat::from_status(current) {
+                    Repeat::All => Repeat::One,
+                    Repeat::One => Repeat::Off,
+                    Repeat::Off => Repeat::All,
+                };
                 let _ = backend
                     .commands
                     .send(Command::Player(id, Action::Repeat(next)));
@@ -32336,6 +32340,26 @@ mod selection_tests {
             before,
             "publish_help must not publish the Help menu while Pane::Browse is active"
         );
+    }
+
+    /// Cycling repeat when `<repeat>255</repeat>` was received must not
+    /// overflow `u8` arithmetic.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cycle_repeat_handles_max_u8_without_overflow() {
+        let (backend, first, _second) = two_players().await;
+        {
+            let mut reg = backend.registry.lock().unwrap();
+            let entry = reg.get_mut(&first.id()).unwrap();
+            entry.status = Some(bluos::Status {
+                repeat: Some(u8::MAX),
+                ..Default::default()
+            });
+        }
+        let _ = backend.commands.send(Command::CycleRepeat(first.id()));
+        until("the repeat command reaches the player", || {
+            asked(&first, "/Repeat") >= 1
+        })
+        .await;
     }
 }
 
