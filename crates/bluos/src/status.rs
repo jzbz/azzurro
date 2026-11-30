@@ -449,7 +449,7 @@ impl Status {
         if self
             .actions()
             .iter()
-            .any(|a| a.name == name && a.url.is_some())
+            .any(|a| a.name == name && a.url.as_deref().is_some_and(|u| !u.is_empty()))
         {
             return true;
         }
@@ -989,5 +989,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.now_playing().as_deref(), Some("Song — Band"));
+    }
+
+    #[test]
+    fn action_with_empty_url_is_not_available() {
+        let s: Status = quick_xml::de::from_str(
+            r#"<status etag="1"><streamUrl>http://example.invalid/live</streamUrl><actions><action name="skip" url=""/></actions></status>"#,
+        )
+        .unwrap();
+        assert!(!s.can_skip());
     }
 }
