@@ -324,7 +324,11 @@ async fn settings(device: DeviceId, page: Option<String>) -> Result<()> {
     }
     println!();
 
-    fn show(entries: &[Entry], page: &bluos::settings::Settings, depth: usize) {
+    fn show(
+        entries: &[Entry],
+        availability: &bluos::settings::AvailabilityIndex<'_>,
+        depth: usize,
+    ) {
         let pad = "  ".repeat(depth);
         for entry in entries {
             match entry {
@@ -338,7 +342,7 @@ async fn settings(device: DeviceId, page: Option<String>) -> Result<()> {
                             String::new()
                         }
                     );
-                    show(&group.entries, page, depth + 1);
+                    show(&group.entries, availability, depth + 1);
                 }
                 Entry::Setting(setting) => {
                     let state = match setting.kind {
@@ -359,7 +363,7 @@ async fn settings(device: DeviceId, page: Option<String>) -> Result<()> {
                             format!("  {}..{}{}", r.min, r.max, r.units.as_deref().unwrap_or(""))
                         })
                         .unwrap_or_default();
-                    let gated = if page.is_available(setting) {
+                    let gated = if availability.is_available(setting) {
                         String::new()
                     } else {
                         let (name, value) = setting.depends_on.clone().unwrap_or_default();
@@ -382,7 +386,8 @@ async fn settings(device: DeviceId, page: Option<String>) -> Result<()> {
         }
     }
 
-    show(&page.entries, &page, 0);
+    let availability = page.availability();
+    show(&page.entries, &availability, 0);
     Ok(())
 }
 

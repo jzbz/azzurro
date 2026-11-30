@@ -9488,6 +9488,18 @@ fn walk_settings(
     rows: &mut Vec<SettingData>,
     index: &mut i32,
 ) {
+    let availability = page.availability();
+    walk_settings_with(entries, &availability, sleep, drafts, rows, index);
+}
+
+fn walk_settings_with(
+    entries: &[SettingEntry],
+    availability: &bluos::settings::AvailabilityIndex<'_>,
+    sleep: Option<u32>,
+    drafts: &BTreeMap<String, String>,
+    rows: &mut Vec<SettingData>,
+    index: &mut i32,
+) {
     for entry in entries {
         match entry {
             SettingEntry::Group(group) if group.is_page_link() => {
@@ -9518,10 +9530,10 @@ fn walk_settings(
                         ..SettingData::blank()
                     });
                 }
-                walk_settings(&group.entries, page, sleep, drafts, rows, index);
+                walk_settings_with(&group.entries, availability, sleep, drafts, rows, index);
             }
             SettingEntry::Setting(setting) => {
-                let available = page.is_available(setting);
+                let available = availability.is_available(setting);
                 let bounds = setting.range.clone().unwrap_or_default();
 
                 // A setting with a webview is one the player declines to
@@ -32210,6 +32222,41 @@ mod selection_tests {
                 .with_entry(first.id(), Entry::upgrade_in_flight)
                 .unwrap_or(false),
             "a mismatched generation must not clear an active upgrade"
+        );
+    }
+
+    /// Flattening a large settings page where every row carries `dependsOn`
+    /// targeting the last setting must stay linear rather than quadratic in
+    /// the number of settings.
+    #[test]
+    fn walk_settings_scales_linearly_with_depends_on_rows() {
+        const COUNT: usize = 5_000;
+        let mut xml = String::from(r#"<settings schemaVersion="28">"#);
+        for i in 0..COUNT {
+            xml.push_str(&format!(
+                r#"<setting id="s{i}" name="s{i}" displayName="Row {i}" class="boolean" value="0"><dependsOn name="target" value="1"/></setting>"#
+            ));
+        }
+        xml.push_str(
+            r#"<setting id="target" name="target" displayName="Target" class="boolean" value="1"/>"#,
+        );
+        xml.push_str("</settings>");
+
+        let page = bluos::settings::parse(&xml, "http://127.0.0.1:11001").expect("valid settings");
+        assert!(page.settings()[0].depends_on.is_some());
+        let drafts = BTreeMap::new();
+        let mut rows = Vec::new();
+        let mut index = 0;
+        let started = Instant::now();
+        walk_settings(&page.entries, &page, None, &drafts, &mut rows, &mut index);
+        let elapsed = started.elapsed();
+
+        assert_eq!(rows.len(), COUNT + 1);
+        assert!(rows.iter().all(|r| r.available));
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "walk_settings on {} rows took {elapsed:?} (quadratic dependsOn scan)",
+            COUNT + 1
         );
     }
 }

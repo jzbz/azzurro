@@ -23,7 +23,7 @@
 //! `name`/`displayName` — which is the one thing here that has to be read
 //! carefully.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use quick_xml::Reader;
@@ -104,6 +104,51 @@ impl Settings {
     }
 
     /// Whether a setting's precondition is met, and it should be shown.
+    pub fn is_available(&self, setting: &Setting) -> bool {
+        match &setting.depends_on {
+            Some((name, wanted)) => self.value_of(name) == Some(wanted.as_str()),
+            None => true,
+        }
+    }
+
+    /// Build a one-pass lookup table for checking availability across many
+    /// settings in O(N) total time instead of re-walking the tree per row.
+    pub fn availability(&self) -> AvailabilityIndex<'_> {
+        fn index<'a>(entries: &'a [Entry], values: &mut HashMap<&'a str, Option<&'a str>>) {
+            for entry in entries {
+                match entry {
+                    Entry::Setting(setting) => {
+                        if let Some(name) = setting.name.as_deref() {
+                            // Keep the first matching setting in tree order to
+                            // match `Settings::value_of` even when it carries no
+                            // value.
+                            values.entry(name).or_insert(setting.value.as_deref());
+                        }
+                    }
+                    Entry::Group(group) => index(&group.entries, values),
+                }
+            }
+        }
+        let mut values = HashMap::new();
+        index(&self.entries, &mut values);
+        AvailabilityIndex { values }
+    }
+}
+
+/// Borrowed name-to-value lookup table over a [`Settings`] document for O(1)
+/// [`Self::is_available`] checks when rendering an entire page.
+#[derive(Debug, Clone)]
+pub struct AvailabilityIndex<'a> {
+    values: HashMap<&'a str, Option<&'a str>>,
+}
+
+impl<'a> AvailabilityIndex<'a> {
+    /// Same lookup semantics as [`Settings::value_of`], in O(1) average time.
+    pub fn value_of(&self, name: &str) -> Option<&'a str> {
+        self.values.get(name).copied().flatten()
+    }
+
+    /// Same semantics as [`Settings::is_available`], in O(1) average time.
     pub fn is_available(&self, setting: &Setting) -> bool {
         match &setting.depends_on {
             Some((name, wanted)) => self.value_of(name) == Some(wanted.as_str()),
@@ -671,6 +716,38 @@ mod tests {
             .find(|s| s.id == "reset")
             .unwrap();
         assert!(page.is_available(reset));
+    }
+
+    #[test]
+    fn availability_index_matches_value_of_including_duplicates() {
+        let xml = r#"<settings schemaVersion="28">
+            <setting id="first" name="dup" class="boolean"/>
+            <setting id="second" name="dup" class="boolean" value="ON"/>
+            <setting id="dep-dup" name="dep-dup" class="boolean">
+                <dependsOn name="dup" value="ON"/>
+            </setting>
+            <menuGroup id="nested">
+                <setting id="flag" name="flag" class="boolean" value="ON"/>
+            </menuGroup>
+            <setting id="dep-ok" name="dep-ok" class="boolean">
+                <dependsOn name="flag" value="ON"/>
+            </setting>
+        </settings>"#;
+        let page = parse(xml, "http://192.0.2.155:11001").unwrap();
+        let index = page.availability();
+
+        assert_eq!(index.value_of("dup"), page.value_of("dup"));
+        assert_eq!(index.value_of("dup"), None);
+        assert_eq!(index.value_of("flag"), page.value_of("flag"));
+        assert_eq!(index.value_of("flag"), Some("ON"));
+        for setting in page.settings() {
+            assert_eq!(
+                index.is_available(setting),
+                page.is_available(setting),
+                "index disagreed on setting {}",
+                setting.id
+            );
+        }
     }
 
     #[test]
