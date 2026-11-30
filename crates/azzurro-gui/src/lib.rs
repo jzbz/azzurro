@@ -1403,6 +1403,12 @@ impl Poll {
         self.heard.notify_one();
     }
 
+    /// Shortest interval an announcement wakeup may shorten a failed-poll wait
+    /// to, so a flood of unauthenticated broadcasts cannot turn an offline
+    /// player into a tight HTTP retry loop. Retirement (`gone`) still wakes
+    /// immediately.
+    const MIN_HEARD_WAIT: Duration = Duration::from_secs(1);
+
     /// Wait out `wait`, unless the player announces itself or is retired
     /// first. Answers whether the wait was cut short.
     ///
@@ -1412,10 +1418,18 @@ impl Poll {
     /// the backoff reached its ceiling sat unreachable in the window for
     /// another thirty seconds.
     async fn wait_out(&self, wait: Duration) -> bool {
+        let earliest = tokio::time::Instant::now() + wait.min(Self::MIN_HEARD_WAIT);
         tokio::select! {
-            () = tokio::time::sleep(wait) => false,
-            () = self.heard.notified() => true,
+            biased;
             () = self.gone.notified() => true,
+            () = tokio::time::sleep(wait) => false,
+            () = self.heard.notified() => {
+                tokio::select! {
+                    biased;
+                    () = self.gone.notified() => true,
+                    () = tokio::time::sleep_until(earliest) => true,
+                }
+            }
         }
     }
 }
@@ -31879,6 +31893,31 @@ mod selection_tests {
             || stalled_in_flight.load(Ordering::SeqCst) == 0,
         )
         .await;
+    }
+
+    /// Repeated LSDP announcements must not cut `Poll::wait_out` shorter than
+    /// the minimum retry floor, while retirement must still wake immediately.
+    #[tokio::test]
+    async fn poll_wait_out_enforces_floor_under_heard_flood() {
+        let poll = Arc::new(Poll::default());
+        poll.heard();
+        let started = Instant::now();
+        let woke = poll.wait_out(Duration::from_secs(30)).await;
+        let elapsed = started.elapsed();
+        assert!(woke, "an announcement still shortens a long backoff");
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "heard wakeup must enforce a minimum retry floor, but returned in {elapsed:?}"
+        );
+
+        let retiring = Arc::new(Poll::default());
+        retiring.retire();
+        let started = Instant::now();
+        assert!(retiring.wait_out(Duration::from_secs(30)).await);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "retirement must still wake wait_out immediately"
+        );
     }
 }
 
