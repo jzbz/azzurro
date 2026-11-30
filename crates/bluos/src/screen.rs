@@ -1181,9 +1181,12 @@ pub fn appending(uri: &str) -> Option<String> {
         match pair.split_once('=') {
             Some(("u", encoded)) => {
                 wrapped = true;
-                let (inner, dropped) = without_playnow(encoded);
-                changed |= dropped;
-                parts.push(format!("u={inner}"));
+                if let Some(inner) = strip_playnow_from_encoded_add(encoded) {
+                    changed = true;
+                    parts.push(format!("u={inner}"));
+                } else {
+                    parts.push(pair.to_owned());
+                }
             }
             _ => parts.push(pair.to_owned()),
         }
@@ -1194,20 +1197,62 @@ pub fn appending(uri: &str) -> Option<String> {
     // mention `playnow` — the shelf's bookkeeping — and stripping it there
     // changed nothing the player acts on, so the station replaced what was
     // playing while the app said it had been added to the end.
-    if wrapped && !changed {
-        return None;
+    if wrapped {
+        return changed.then(|| format!("{path}?{}", parts.join("&")));
     }
 
     // A bare command, not wrapped: `/Add?playnow=1&file=…` on its own.
-    if !changed {
-        let (rebuilt, dropped) = without_playnow(query);
-        if !dropped {
-            return None;
-        }
-        return Some(format!("{path}?{rebuilt}"));
+    if path != "/Add" {
+        return None;
     }
+    let mut kept: Vec<&str> = Vec::new();
+    for pair in query.split('&') {
+        if pair == "playnow=1" {
+            changed = true;
+        } else {
+            kept.push(pair);
+        }
+    }
+    if !changed {
+        return None;
+    }
+    if kept.is_empty() {
+        Some(path.to_owned())
+    } else {
+        Some(format!("{path}?{}", kept.join("&")))
+    }
+}
 
-    Some(format!("{path}?{}", parts.join("&")))
+/// Remove `playnow=1` query parameters from a percent-encoded `/Add?...`
+/// command carried in `u=`, preserving every other encoded parameter verbatim.
+fn strip_playnow_from_encoded_add(encoded: &str) -> Option<String> {
+    let (enc_path, sep, enc_query) = if let Some((p, q)) = encoded.split_once("%3F") {
+        (p, "%3F", q)
+    } else if let Some((p, q)) = encoded.split_once("%3f") {
+        (p, "%3f", q)
+    } else {
+        return None;
+    };
+    if percent_encoding::percent_decode_str(enc_path).decode_utf8_lossy() != "/Add" {
+        return None;
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut dropped = false;
+    for pair in enc_query.split("%26") {
+        if pair.eq_ignore_ascii_case("playnow%3D1") {
+            dropped = true;
+        } else {
+            kept.push(pair);
+        }
+    }
+    if !dropped {
+        return None;
+    }
+    if kept.is_empty() {
+        Some(enc_path.to_owned())
+    } else {
+        Some(format!("{enc_path}{sep}{}", kept.join("%26")))
+    }
 }
 
 /// Whether pressing this action makes the player start making sound.
@@ -1266,35 +1311,23 @@ fn is_play_command(command: &str) -> bool {
 /// `%3D` is matched in either case, since [`starts_playing`] decodes either
 /// and a lowercase one left behind would play the track Queue Builder Mode
 /// was meant to append. `%26` has no letter in it to differ by.
+#[cfg(test)]
 fn without_playnow(query: &str) -> (String, bool) {
-    let mut out = query.to_owned();
-    let mut dropped = false;
-
-    for pattern in [
+    const PATTERNS: &[&str] = &[
         "playnow%3D1%26",
         "playnow%3d1%26",
         "%26playnow%3D1",
         "%26playnow%3d1",
         "playnow=1&",
         "&playnow=1",
-    ] {
-        // Removing one occurrence can join its neighbors into another:
-        // "playn" + "playnow=1&" + "ow=1&" becomes a match that a single
-        // `replace` would leave behind. Replacing until it settled caught that
-        // but took a pass over the whole query per level of nesting, which is
-        // quadratic in a URI the player chose.
-        //
-        // So the query is copied across once and a match is taken off the end
-        // of what has been copied the moment it completes, which catches a
-        // join as it forms. None of these patterns overlaps itself, so this
-        // settles on exactly what the repeated replace did.
-        let source = std::mem::take(&mut out);
-        for c in source.chars() {
-            out.push(c);
-            if out.ends_with(pattern) {
-                out.truncate(out.len() - pattern.len());
-                dropped = true;
-            }
+    ];
+    let mut out = String::with_capacity(query.len());
+    let mut dropped = false;
+    for c in query.chars() {
+        out.push(c);
+        while let Some(pattern) = PATTERNS.iter().find(|p| out.ends_with(**p)) {
+            out.truncate(out.len() - pattern.len());
+            dropped = true;
         }
     }
     (out, dropped)
@@ -2876,6 +2909,32 @@ mod tests {
         assert_eq!(
             appending(uri).as_deref(),
             Some("/Add?file=%2Fmusic%2Fplaynow%3D1.flac")
+        );
+    }
+
+    #[test]
+    fn appending_respects_add_path_and_parameter_boundaries() {
+        // A filename whose percent-encoded value contains `%26playnow%3D1`
+        // (literal `&playnow=1` inside the path) must not be corrupted or
+        // mistaken for a `playnow=1` query parameter.
+        let encoded_name = "/Add?playnow=1&file=%2Fmusic%2Fx%26playnow%3D1.flac";
+        assert_eq!(
+            appending(encoded_name).as_deref(),
+            Some("/Add?file=%2Fmusic%2Fx%26playnow%3D1.flac")
+        );
+        let not_playing = "/Add?file=%2Fmusic%2Fx%26playnow%3D1.flac";
+        assert!(!starts_playing(not_playing));
+        assert_eq!(appending(not_playing), None);
+
+        // Non-/Add commands carrying `playnow=1` do not start playback and must
+        // not be rewritten.
+        assert_eq!(appending("/DeleteFavourite?playnow=1&id=3"), None);
+
+        // Cross-pattern nesting in `without_playnow` must not leave a match
+        // behind after a later pattern removes the inner occurrence.
+        assert_eq!(
+            without_playnow("playn%26playnow%3D1ow%3D1%26"),
+            (String::new(), true)
         );
     }
     #[test]
