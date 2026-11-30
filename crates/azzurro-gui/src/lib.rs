@@ -8443,17 +8443,17 @@ impl Backend {
             .flatten();
         let client = device.and_then(|id| self.with_entry(id, |e| e.client.clone()));
 
-        // Settings and Help have the pane while either is open; publishing
-        // here would fight them for the title.
-        {
-            let browsing = self.browsing.lock().unwrap();
+        // Check pane, build the screen's rows, collate, and update `derived`
+        // under a single `browsing` guard so concurrent pane switches or
+        // navigations cannot interleave between reading the screen and writing
+        // its derived index or era.
+        let (blocks, selector, recent, empty, header, title, can_go_back, search, era, paged) = {
+            let mut browsing = self.browsing.lock().unwrap();
+            // Settings and Help have the pane while either is open; publishing
+            // here would fight them for the title.
             if !matches!(browsing.pane, Pane::Browse) {
                 return;
             }
-        }
-
-        let (blocks, selector, recent, empty, header, title, can_go_back, search, era) = {
-            let browsing = self.browsing.lock().unwrap();
 
             let Some(screen) = browsing.current() else {
                 // No screen. Where that is because the pane is standing in for
@@ -8708,6 +8708,25 @@ impl Backend {
             // that has both is showing content, so the content wins.
             let empty = empty.filter(|_| blocks.is_empty());
             let recent = browsing.recent.clone();
+            let paged = holds_a_window(screen);
+            let can_go_back = browsing.trail.len() > 1;
+            let era = browsing.era;
+
+            // Before `blocks` is handed over and consumed, and under the same
+            // `browsing` guard that read `screen`: working them out under a
+            // separate lock let a concurrent navigation swap the screen
+            // between building `blocks` and writing `browsing.derived`.
+            browsing.derived = if !paged {
+                collate(&mut blocks);
+                derived_index(&blocks)
+            } else {
+                // A list the player indexed uses the player's own offsets, and
+                // one still arriving cannot be indexed from the part in hand:
+                // the letters would stop wherever the paging had got to. Nor
+                // can the last window of one, which has nothing left to page
+                // on but is still thirty rows of two thousand.
+                Vec::new()
+            };
 
             (
                 blocks,
@@ -8716,44 +8735,22 @@ impl Backend {
                 empty,
                 header,
                 title,
-                browsing.trail.len() > 1,
+                can_go_back,
                 search,
-                // The screen these rows are of, read under the guard they
-                // were read under. See [`Viewing::era`].
-                browsing.era,
+                era,
+                paged,
             )
         };
 
-        let mut blocks = blocks;
-        {
-            // Before `blocks` is handed over and consumed. Worth doing here
-            // rather than on demand because these are the rows as flattened for
-            // the window, headings and all — working them out a second time
-            // somewhere else is how the letters and the rows drift apart.
-            let mut browsing = self.browsing.lock().unwrap();
-            // Whether the window is looking at a slice of something longer.
-            // Home and End mean a fetch on one of these and a scroll on a list
-            // held whole, and only the window knows how tall its own pane is.
-            let paged = browsing.current().is_some_and(holds_a_window);
-            let ui = self.ui.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = ui.upgrade() {
-                    ui.set_browse_paged(paged);
-                }
-            });
-            browsing.derived = match browsing.current() {
-                Some(screen) if !holds_a_window(screen) => {
-                    collate(&mut blocks);
-                    derived_index(&blocks)
-                }
-                // A list the player indexed uses the player's own offsets, and
-                // one still arriving cannot be indexed from the part in hand:
-                // the letters would stop wherever the paging had got to. Nor
-                // can the last window of one, which has nothing left to page
-                // on but is still thirty rows of two thousand.
-                _ => Vec::new(),
-            };
-        }
+        // Whether the window is looking at a slice of something longer.
+        // Home and End mean a fetch on one of these and a scroll on a list
+        // held whole, and only the window knows how tall its own pane is.
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.set_browse_paged(paged);
+            }
+        });
 
         self.send_browse(
             blocks,
@@ -8773,11 +8770,9 @@ impl Backend {
         // nothing else was putting it back, so walking into a row from halfway
         // down a list opened the next screen halfway down as well.
         //
-        // On the era rather than on every publish. This runs again for a status
-        // change or an arriving thumbnail, and resetting there would drag the
-        // list out from under anyone reading it; a page arriving as the list is
-        // scrolled must not do it either, and neither changes the era.
-        let era = self.browsing.lock().unwrap().era;
+        // On the snapshot's era rather than re-reading `browsing.era` under a
+        // separate lock: a concurrent navigation must not cause this publish to
+        // consume the next screen's era before its rows have been sent.
         if !already_sent(&self.sent_era, era) {
             self.scroll_browse_to(0);
         }
