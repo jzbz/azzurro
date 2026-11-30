@@ -184,8 +184,25 @@ impl Discovery {
                     if let Some(e) = decoded.skipped {
                         tracing::debug!(%from, "LSDP packet only partly decodable: {e}");
                     }
-                    if !decoded.announces.is_empty() {
-                        return Ok(decoded.announces);
+                    let peer = from.ip().to_canonical();
+                    let announces: Vec<Announce> = decoded
+                        .announces
+                        .into_iter()
+                        .filter(|announce| {
+                            if IpAddr::V4(announce.address) == peer {
+                                true
+                            } else {
+                                tracing::debug!(
+                                    %from,
+                                    claimed = %announce.address,
+                                    "dropping LSDP announcement whose address does not match UDP peer"
+                                );
+                                false
+                            }
+                        })
+                        .collect();
+                    if !announces.is_empty() {
+                        return Ok(announces);
                     }
                 }
                 Err(e) => tracing::debug!(%from, "undecodable LSDP packet: {e}"),
@@ -500,14 +517,17 @@ mod tests {
     /// The six-byte LSDP header, with byte 0 pointing at the first message.
     const HEADER: [u8; 6] = [0x06, b'L', b'S', b'D', b'P', 0x01];
 
-    /// One announce message: node id `aa:bb:cc:dd`, address 192.0.2.155, one
-    /// record of class 0:1 — a player — carrying no TXT pairs.
-    const ANNOUNCE: [u8; 16] = [
-        0x10, b'A', // length and type
-        0x04, 0xaa, 0xbb, 0xcc, 0xdd, // node id
-        0x04, 192, 0, 2, 155, // address
-        0x01, 0x00, 0x01, 0x00, // one record, class 0:1, no TXT
-    ];
+    /// One announce message: node id `aa:bb:cc:dd`, address `ip`, one record of
+    /// class 0:1 — a player — carrying no TXT pairs.
+    fn announce_msg(ip: Ipv4Addr) -> [u8; 16] {
+        let [a, b, c, d] = ip.octets();
+        [
+            0x10, b'A', // length and type
+            0x04, 0xaa, 0xbb, 0xcc, 0xdd, // node id
+            0x04, a, b, c, d, // address
+            0x01, 0x00, 0x01, 0x00, // one record, class 0:1, no TXT
+        ]
+    }
 
     fn announce(node_id: &[u8], classes: &[(u8, u8)]) -> Announce {
         Announce {
@@ -652,9 +672,9 @@ mod tests {
     }
 
     /// A packet with `padding` bytes of unknown messages in front of one
-    /// announcement, so that a buffer smaller than the whole packet keeps the
-    /// padding and loses the player.
-    fn padded_packet(padding: usize) -> Vec<u8> {
+    /// announcement carrying `ip`, so that a buffer smaller than the whole
+    /// packet keeps the padding and loses the player.
+    fn padded_packet_for(padding: usize, ip: Ipv4Addr) -> Vec<u8> {
         let mut packet = HEADER.to_vec();
         while packet.len() < padding {
             // One message of an unknown type, which the decoder steps over
@@ -663,8 +683,12 @@ mod tests {
             packet.push(b'Z');
             packet.resize(packet.len() + 0xff - 2, 0);
         }
-        packet.extend_from_slice(&ANNOUNCE);
+        packet.extend_from_slice(&announce_msg(ip));
         packet
+    }
+
+    fn padded_packet(padding: usize) -> Vec<u8> {
+        padded_packet_for(padding, Ipv4Addr::LOCALHOST)
     }
 
     /// Loopback only: nothing here binds the LSDP port or broadcasts.
@@ -690,7 +714,29 @@ mod tests {
             .unwrap();
 
         assert_eq!(announces.len(), 1);
-        assert_eq!(announces[0].address, Ipv4Addr::new(192, 0, 2, 155));
+        assert_eq!(announces[0].address, Ipv4Addr::LOCALHOST);
+    }
+
+    #[tokio::test]
+    async fn announcement_claiming_different_ip_than_udp_peer_is_dropped() {
+        let (discovery, sender, addr) = listening().await;
+        // Spoofed announcement claiming 192.0.2.155 from 127.0.0.1 is dropped.
+        sender
+            .send_to(&padded_packet_for(0, Ipv4Addr::new(192, 0, 2, 155)), addr)
+            .await
+            .unwrap();
+        // Genuine announcement matching 127.0.0.1 is accepted.
+        sender
+            .send_to(&padded_packet_for(0, Ipv4Addr::LOCALHOST), addr)
+            .await
+            .unwrap();
+
+        let announces = tokio::time::timeout(Duration::from_secs(5), discovery.recv())
+            .await
+            .expect("the matching announcement arrives")
+            .unwrap();
+        assert_eq!(announces.len(), 1);
+        assert_eq!(announces[0].address, Ipv4Addr::LOCALHOST);
     }
 
     /// Whether this machine tells a connected UDP socket that its peer is not
