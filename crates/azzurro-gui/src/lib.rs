@@ -17960,11 +17960,13 @@ async fn open_in_browser(ui: &slint::Weak<AppWindow>, url: String) {
     // call site, because a call site that forgot was exactly how a settings
     // row came to reach this with whatever its `<webview>` said.
     let Some(parsed) = web_page(&url) else {
-        tracing::warn!("refusing to open {url}: not a web page");
+        tracing::warn!("refusing to open {url:?}: not a web page");
         say(ui, "That link is not a web page");
         return;
     };
-    tracing::info!("opening {url} in a browser");
+    let host = parsed.host_str().map(str::to_owned);
+    let canonical = String::from(parsed);
+    tracing::info!("opening {canonical} in a browser");
 
     // Named in the message rather than left to the user to guess. Several of
     // these call sites carry a URL the player chose — the Info link and the
@@ -17973,9 +17975,7 @@ async fn open_in_browser(ui: &slint::Weak<AppWindow>, url: String) {
     // player's say-so should at least say where. Sign-in pages are genuinely
     // on someone else's site, so refusing off-player destinations outright
     // would break what this is for; showing them costs nothing.
-    let host = parsed.host_str().map(str::to_owned);
-
-    match tokio::task::spawn_blocking(move || launch_browser(url)).await {
+    match tokio::task::spawn_blocking(move || launch_browser(canonical)).await {
         Ok(Ok(())) => match host {
             Some(host) => say(ui, format!("Opened {host} in your browser")),
             None => say(ui, "Opened in your browser"),
@@ -24047,6 +24047,22 @@ mod selection_tests {
                 .any(|u| u.ends_with("/console"))
         })
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_in_browser_forwards_canonicalized_url() {
+        let _browser = watching_the_browser().await;
+        let ui = slint::Weak::default();
+        open_in_browser(
+            &ui,
+            "https://example.com\\path with spaces\r\n?q=\"1\"".to_owned(),
+        )
+        .await;
+        let opened = OPENED_IN_BROWSER.lock().unwrap().clone();
+        assert_eq!(
+            opened,
+            vec!["https://example.com/path%20with%20spaces?q=%221%22".to_owned()]
+        );
     }
 
     /// A switch, and two settings that need it on while it is off: a button,
