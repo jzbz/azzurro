@@ -46,9 +46,11 @@ pub enum Glyph {
     /// same picture read as one entry drawn twice.
     Headphones,
     /// TuneIn: a dot between two arcs, which is a signal going out rather than
-    /// a set receiving one. The three radio services in the sidebar are told
-    /// apart by their pictures, so each keeps one of its own.
+    /// a set receiving one. The radio services in the sidebar are told apart by
+    /// their pictures, so each keeps one of its own.
     Broadcast,
+    /// iHeartRadio: Lucide's `heart-pulse`, keeping it distinct from Radio.
+    HeartPulse,
     Station,
     Favourite,
     Preset,
@@ -422,9 +424,11 @@ fn reading(title: &str, source: Option<&str>, settings: bool) -> Option<Glyph> {
     } else if has("station") {
         Some(Glyph::Station)
     } else if has("radio paradise") {
-        // Both of these come before the general radio test below, which their
-        // names would otherwise answer first.
+        // Specific radio services come before the general radio test below,
+        // which their names would otherwise answer first.
         Some(Glyph::Headphones)
+    } else if has("iheart") || has("i heart") {
+        Some(Glyph::HeartPulse)
     } else if has("tunein") || has("tune in") {
         Some(Glyph::Broadcast)
     } else if has("radio") {
@@ -524,6 +528,10 @@ mod tests {
         assert_eq!(
             glyph_for("TuneIn", Some("/images/ui/Source/TuneInSourceIcon.png")),
             Some(Glyph::Broadcast)
+        );
+        assert_eq!(
+            glyph_for("iHeartRadio", Some("/images/ui/Source/iHRSourceIcon.png")),
+            Some(Glyph::HeartPulse)
         );
 
         // Still deferred to, and this is the line that matters: a station's
