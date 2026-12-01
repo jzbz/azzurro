@@ -260,6 +260,85 @@ fn builder() -> reqwest::ClientBuilder {
         }))
 }
 
+/// What came back from submitting one of the player's own web forms.
+///
+/// Most forms answer with another page on the player — the same form with a
+/// message when something was wrong, or the next step's form when it was
+/// right. Music services that sign in through OAuth answer with a redirect off
+/// the player (either directly to the service's authorization URL or wrapped
+/// in BluOS's `sovi://redirect?href=…` scheme), which this client never
+/// fetches and instead hands back to be opened in the desktop's browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormReply {
+    /// An HTML page served by the player itself.
+    Page(String),
+    /// An off-player `http` or `https` URL the player redirected to.
+    Redirect(String),
+}
+
+enum FormRedirect {
+    OnPlayer(reqwest::Url),
+    External(String),
+}
+
+/// A `reqwest::Client` that never follows redirects automatically, used by
+/// [`Client::submit_form`] so off-player OAuth redirects can be returned to
+/// the caller instead of being followed or rejected as transport errors.
+fn no_redirect_http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+/// Decide what a `Location` header returned by a form submission points at.
+///
+/// BluOS players answer OAuth sign-in submits either with a direct 303 to the
+/// service's `https://` authorization page (TIDAL, TuneIn, Airable, KKBOX,
+/// Neil Young Archives, Custom Channels) or with `sovi://redirect?href=<url>`
+/// (YouTube Music, Bugs), which tells the controller to open `<url>` in the
+/// desktop browser rather than an embedded webview.
+///
+/// Only `http` and `https` URLs with a host are accepted; anything else
+/// (`file://`, `smb://`, `javascript:`, or a malformed `sovi://` target) is
+/// rejected with [`Error::OffPlayer`].
+fn resolve_form_redirect(
+    current: &reqwest::Url,
+    location: &str,
+    device: DeviceId,
+) -> Result<FormRedirect> {
+    let off_player = || Error::OffPlayer {
+        device,
+        url: location.to_owned(),
+    };
+
+    if let Ok(parsed) = reqwest::Url::parse(location)
+        && parsed.scheme().eq_ignore_ascii_case("sovi")
+    {
+        if parsed.host_str() != Some("redirect") {
+            return Err(off_player());
+        }
+        let Some((_, href)) = parsed.query_pairs().find(|(k, _)| k == "href") else {
+            return Err(off_player());
+        };
+        let target = reqwest::Url::parse(&href).map_err(|_| off_player())?;
+        if !matches!(target.scheme(), "http" | "https") || target.host_str().is_none() {
+            return Err(off_player());
+        }
+        return Ok(FormRedirect::External(target.into()));
+    }
+
+    let target = current.join(location).map_err(|_| off_player())?;
+    if !matches!(target.scheme(), "http" | "https") || target.host_str().is_none() {
+        return Err(off_player());
+    }
+    if target.host_str() == current.host_str() {
+        Ok(FormRedirect::OnPlayer(target))
+    } else {
+        Ok(FormRedirect::External(target.into()))
+    }
+}
+
 /// Which playlist an add is aimed at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaylistTarget {
@@ -886,12 +965,15 @@ impl Client {
         Ok(crate::forms::parse(&body).into_iter().next())
     }
 
-    /// Send a form back, and return the page that comes of it.
+    /// Send a form back, and return the page or off-player redirect that comes
+    /// of it.
     ///
-    /// The answer is another page rather than a status: signing in wrong comes
-    /// back as the same form with a message on it, and asking to add a share
-    /// comes back as the next step's form. Handing the body to the caller is
-    /// what lets one screen follow another without knowing which pages exist.
+    /// Most answers are another page rather than a status: signing in wrong
+    /// comes back as the same form with a message on it, and asking to add a
+    /// share comes back as the next step's form. OAuth music services instead
+    /// answer `303 See Other` to the service's authorization page (or to
+    /// `sovi://redirect?href=…`); those are never fetched here and come back as
+    /// [`FormReply::Redirect`] for the desktop's browser.
     ///
     /// `pressed` is the name of the button, which is how these pages tell one
     /// action from another: Login and Logout post the same fields and differ
@@ -901,36 +983,75 @@ impl Client {
         form: &crate::forms::Form,
         values: &std::collections::BTreeMap<String, String>,
         pressed: &crate::forms::Submit,
-    ) -> Result<String> {
+    ) -> Result<FormReply> {
         let body = form_body(form, values, pressed);
-
         let url = self.web_url(&form.action)?;
-        let request = if form.post {
-            self.http
-                .post(url)
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    "application/x-www-form-urlencoded",
-                )
-                .body(body)
+        let mut current = reqwest::Url::parse(&url).map_err(|_| Error::OffPlayer {
+            device: self.id,
+            url: url.clone(),
+        })?;
+        let mut method_post = form.post;
+        let mut payload = if method_post {
+            Some(body)
         } else {
-            let mut parsed = reqwest::Url::parse(&url).map_err(|_| Error::OffPlayer {
-                device: self.id,
-                url: url.clone(),
-            })?;
             if !body.is_empty() {
-                let query = match parsed.query() {
+                let query = match current.query() {
                     Some(existing) if !existing.is_empty() => format!("{existing}&{body}"),
                     _ => body,
                 };
-                parsed.set_query(Some(&query));
+                current.set_query(Some(&query));
             }
-            self.http.get(parsed)
+            None
         };
 
-        let response = self.send(request.timeout(REQUEST_TIMEOUT)).await?;
+        let http = no_redirect_http_client()?;
 
-        self.body(response).await
+        for hop in 0..=MAX_HOPS {
+            let request = if method_post {
+                http.post(current.clone())
+                    .header(
+                        reqwest::header::CONTENT_TYPE,
+                        "application/x-www-form-urlencoded",
+                    )
+                    .body(payload.clone().unwrap_or_default())
+            } else {
+                http.get(current.clone())
+            };
+
+            let response = self.send(request.timeout(REQUEST_TIMEOUT)).await?;
+
+            if response.status().is_redirection()
+                && let Some(location) = response.headers().get(reqwest::header::LOCATION)
+            {
+                let location = location.to_str().map_err(|_| Error::OffPlayer {
+                    device: self.id,
+                    url: String::from_utf8_lossy(location.as_bytes()).into_owned(),
+                })?;
+                match resolve_form_redirect(&current, location, self.id)? {
+                    FormRedirect::External(url) => return Ok(FormReply::Redirect(url)),
+                    FormRedirect::OnPlayer(next) => {
+                        if hop == MAX_HOPS {
+                            return Err(Error::Refused("too many redirects".to_owned()));
+                        }
+                        let preserve_method = matches!(
+                            response.status(),
+                            reqwest::StatusCode::TEMPORARY_REDIRECT
+                                | reqwest::StatusCode::PERMANENT_REDIRECT
+                        );
+                        if !preserve_method {
+                            method_post = false;
+                            payload = None;
+                        }
+                        current = next;
+                        continue;
+                    }
+                }
+            }
+
+            return Ok(FormReply::Page(self.body(response).await?));
+        }
+
+        Err(Error::Refused("too many redirects".to_owned()))
     }
 
     /// Every music service the player offers to sign into.
@@ -2533,5 +2654,112 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Refused(_)));
+    }
+
+    #[tokio::test]
+    async fn submit_form_returns_external_oauth_and_sovi_redirects_without_fetching() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or_default();
+                    let response = if req.contains("service=Tidal") {
+                        "HTTP/1.1 303 See Other\r\n\
+                         Location: https://login.tidal.com/authorize?client_id=abc&state=xyz\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if req.contains("service=YTM") {
+                        "HTTP/1.1 303 See Other\r\n\
+                         Location: sovi://redirect?href=https%3A%2F%2Faccounts.google.com%2Fo%2Foauth2%2Fauth%3Fclient_id%3D123%26redirect_uri%3Dhttps%253A%252F%252Foauth.bluos.net%252Foauth2Redirect%252FYTM&external=1\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if req.contains("service=OnPlayer") {
+                        "HTTP/1.1 303 See Other\r\n\
+                         Location: /done\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if first_line.starts_with("GET /done ") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nsigned-in"
+                    } else if req.contains("service=Loop") || first_line.starts_with("GET /loop ") {
+                        "HTTP/1.1 303 See Other\r\n\
+                         Location: /loop\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if req.contains("service=BadSovi") {
+                        "HTTP/1.1 303 See Other\r\n\
+                         Location: sovi://redirect?href=file%3A%2F%2F%2Fetc%2Fpasswd&external=1\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 303 See Other\r\n\
+                         Location: smb://127.0.0.1/share\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = Client::with_http(
+            DeviceId::new(std::net::Ipv4Addr::LOCALHOST, addr.port()),
+            http_client().unwrap(),
+        );
+        let pressed = crate::forms::Submit {
+            name: "login".to_owned(),
+            label: "Login".to_owned(),
+        };
+        let make_form = |service: &str| crate::forms::Form {
+            action: format!("http://127.0.0.1:{}/credentials", addr.port()),
+            post: true,
+            fields: Vec::new(),
+            hidden: std::collections::BTreeMap::from([("service".to_owned(), service.to_owned())]),
+            submits: vec![pressed.clone()],
+        };
+
+        assert_eq!(
+            client
+                .submit_form(&make_form("Tidal"), &Default::default(), &pressed)
+                .await
+                .unwrap(),
+            FormReply::Redirect(
+                "https://login.tidal.com/authorize?client_id=abc&state=xyz".to_owned()
+            )
+        );
+        assert_eq!(
+            client
+                .submit_form(&make_form("YTM"), &Default::default(), &pressed)
+                .await
+                .unwrap(),
+            FormReply::Redirect(
+                "https://accounts.google.com/o/oauth2/auth?client_id=123&redirect_uri=https%3A%2F%2Foauth.bluos.net%2Foauth2Redirect%2FYTM".to_owned()
+            )
+        );
+        assert_eq!(
+            client
+                .submit_form(&make_form("OnPlayer"), &Default::default(), &pressed)
+                .await
+                .unwrap(),
+            FormReply::Page("signed-in".to_owned())
+        );
+        assert!(matches!(
+            client
+                .submit_form(&make_form("BadSovi"), &Default::default(), &pressed)
+                .await,
+            Err(Error::OffPlayer { .. })
+        ));
+        assert!(matches!(
+            client
+                .submit_form(&make_form("BadScheme"), &Default::default(), &pressed)
+                .await,
+            Err(Error::OffPlayer { .. })
+        ));
+        assert!(matches!(
+            client
+                .submit_form(&make_form("Loop"), &Default::default(), &pressed)
+                .await,
+            Err(Error::Refused(_))
+        ));
     }
 }

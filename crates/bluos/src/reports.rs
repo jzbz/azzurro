@@ -52,23 +52,44 @@ pub fn technical_info(html: &str) -> Vec<(String, String)> {
 
 /// What a configuration page says to the reader, if anything.
 ///
-/// These pages carry a sentence above their form — what the service wants, or
-/// what went wrong with the last attempt — in a `bs-header-text` block. Shown
-/// as-is: the player is better placed than this app to explain its own pages,
-/// and a wrong password is reported in the service's own words.
+/// These pages carry a prompt above their form in `bs-header-text`, and when a
+/// submit fails — wrong password, missing code — they unhide a `bs-error`
+/// block with the service's own error text. Visible `bs-error` comes first so
+/// a failure is not masked by the static intro text above it.
 pub fn message(html: &str) -> String {
-    // Only a visible one. The page keeps hidden blocks in the same class for
-    // errors it is not reporting yet.
-    for block in html.split("class=\"bs-header-text\"").skip(1) {
-        let Some(text) = block.split_once('>').map(|(_, rest)| rest) else {
-            continue;
-        };
-        let text = strip_tags(text.split("</div>").next().unwrap_or_default());
-        if !text.is_empty() {
-            return text;
+    for marker in ["class=\"bs-error\"", "class=\"bs-header-text\""] {
+        if let Some(found) = visible_block(html, marker) {
+            return found;
         }
     }
     String::new()
+}
+
+fn visible_block(html: &str, marker: &str) -> Option<String> {
+    for (at, _) in html.match_indices(marker) {
+        let tag_start = html[..at].rfind('<').unwrap_or(at);
+        let after = &html[at + marker.len()..];
+        let Some((tag_tail, rest)) = after.split_once('>') else {
+            continue;
+        };
+        let open_tag = &html[tag_start..at + marker.len() + tag_tail.len()];
+        if is_hidden_tag(open_tag) {
+            continue;
+        }
+        let text = strip_tags(rest.split("</div>").next().unwrap_or_default());
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn is_hidden_tag(open_tag: &str) -> bool {
+    let lower = open_tag.to_ascii_lowercase();
+    lower
+        .split(|c: char| c.is_ascii_whitespace() || c == '<')
+        .any(|token| token == "hidden" || token.starts_with("hidden="))
+        || lower.replace(' ', "").contains("display:none")
 }
 
 /// One music service the player can be signed into.
@@ -474,5 +495,26 @@ mod tests {
             "output ({total_bytes} bytes) must remain bounded by input ({} bytes)",
             crafted.len()
         );
+    }
+
+    #[test]
+    fn message_prefers_visible_error_and_ignores_hidden_blocks() {
+        let prompt_only = r#"
+            <div class="bs-header-text">Login to your Qobuz account.</div>
+            <div class="bs-error" hidden>Old error</div>
+        "#;
+        assert_eq!(message(prompt_only), "Login to your Qobuz account.");
+
+        let with_error = r#"
+            <div class="bs-header-text">Login to your Qobuz account.</div>
+            <div class="bs-error">Invalid username or password</div>
+        "#;
+        assert_eq!(message(with_error), "Invalid username or password");
+
+        let hidden_before_class = r#"
+            <div hidden class="bs-error">Hidden error</div>
+            <div class="bs-header-text">Login to your TIDAL account.</div>
+        "#;
+        assert_eq!(message(hidden_before_class), "Login to your TIDAL account.");
     }
 }

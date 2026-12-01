@@ -52,7 +52,7 @@ mod html;
 /// Shared by the two XML parsers; not part of the crate's surface.
 mod xml;
 
-pub use client::{Client, Repeat, StatusWatch};
+pub use client::{Client, FormReply, Repeat, StatusWatch};
 pub use device::DeviceId;
 pub use discovery::Discovery;
 pub use error::{Error, Result};

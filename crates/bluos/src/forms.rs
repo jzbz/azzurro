@@ -100,6 +100,10 @@ pub fn parse(html: &str) -> Vec<Form> {
     // one choice, and finding the earlier one used to be a scan of everything
     // collected so far — once per input, so quadratic in a page's field count.
     let mut by_name: BTreeMap<String, usize> = BTreeMap::new();
+    // `(field_index, choice_index, input_id)` for radio inputs whose `<label>`
+    // appears after the `<input>`, as on BluOS's quality and explicit-content
+    // radio lists.
+    let mut radio_ids: Vec<(usize, usize, String)> = Vec::new();
     // The tag that started the hidden region, and how deep inside it we are.
     let mut hiding: Option<(String, usize)> = None;
     // A `<label>` is written before the input it names, and its `for` is on
@@ -197,6 +201,7 @@ pub fn parse(html: &str) -> Vec<Form> {
                 match (name.as_str(), closing) {
                     ("form", false) => {
                         by_name.clear();
+                        radio_ids.clear();
                         open = Some(Form {
                             action: attrs.get("action").cloned().unwrap_or_default(),
                             post: attrs
@@ -208,6 +213,16 @@ pub fn parse(html: &str) -> Vec<Form> {
                     }
                     ("form", true) => {
                         if let Some(mut form) = open.take() {
+                            for (field_idx, choice_idx, id) in radio_ids.drain(..) {
+                                if let Some(found) = labels.get(&id)
+                                    && let Some(choice) = form
+                                        .fields
+                                        .get_mut(field_idx)
+                                        .and_then(|f| f.choices.get_mut(choice_idx))
+                                {
+                                    choice.label.clone_from(found);
+                                }
+                            }
                             name_the_fields(&mut form, &labels);
                             forms.push(form);
                         }
@@ -315,9 +330,10 @@ pub fn parse(html: &str) -> Vec<Form> {
                                 form.hidden.insert(field, value);
                             }
                             "radio" => {
+                                let input_id = attrs.get("id").filter(|id| !id.is_empty()).cloned();
                                 let choice = Choice {
-                                    label: attrs
-                                        .get("id")
+                                    label: input_id
+                                        .as_deref()
                                         .and_then(|id| labels.get(id))
                                         .cloned()
                                         .unwrap_or_else(|| value.clone()),
@@ -327,17 +343,26 @@ pub fn parse(html: &str) -> Vec<Form> {
                                 // Radios sharing a name are one choice, so the
                                 // second one joins the first rather than
                                 // starting another field.
-                                match by_name.get(&field) {
-                                    Some(at) => form.fields[*at].choices.push(choice),
+                                let (field_idx, choice_idx) = match by_name.get(&field) {
+                                    Some(&at) => {
+                                        let choice_idx = form.fields[at].choices.len();
+                                        form.fields[at].choices.push(choice);
+                                        (at, choice_idx)
+                                    }
                                     None => {
-                                        by_name.insert(field.clone(), form.fields.len());
+                                        let at = form.fields.len();
+                                        by_name.insert(field.clone(), at);
                                         form.fields.push(Field {
                                             name: field,
                                             kind: Kind::Choice,
                                             choices: vec![choice],
                                             ..Field::default()
                                         });
+                                        (at, 0)
                                     }
+                                };
+                                if let Some(id) = input_id {
+                                    radio_ids.push((field_idx, choice_idx, id));
                                 }
                             }
                             "checkbox" => form.fields.push(Field {
@@ -1184,5 +1209,35 @@ mod tests {
         assert_eq!(capitalize("Quality"), "Quality");
         assert_eq!(capitalize("ipAddress"), "IpAddress");
         assert_eq!(capitalize(""), "");
+    }
+
+    #[test]
+    fn radio_labels_written_after_their_inputs_name_each_choice() {
+        let page = r#"
+<form action="/credentials" method="POST">
+  <ul class="bs-radio-list">
+    <li><input type="radio" name="quality" id="q0" value="HIGH" />
+      <label for="q0">AAC (up to 320 kb/s)</label></li>
+    <li><input type="radio" name="quality" id="q1" value="LOSSLESS" checked />
+      <label for="q1">CD (16-bit up to 48 kHz)</label></li>
+    <li><input type="radio" name="quality" id="q2" value="HI_RES_LOSSLESS" />
+      <label for="q2">HiRes (24-bit up to 192 kHz)</label></li>
+  </ul>
+</form>"#;
+        let form = parse(page).pop().expect("a form");
+        assert_eq!(form.fields.len(), 1);
+        let choices: Vec<(&str, &str, bool)> = form.fields[0]
+            .choices
+            .iter()
+            .map(|c| (c.value.as_str(), c.label.as_str(), c.selected))
+            .collect();
+        assert_eq!(
+            choices,
+            vec![
+                ("HIGH", "AAC (up to 320 kb/s)", false),
+                ("LOSSLESS", "CD (16-bit up to 48 kHz)", true),
+                ("HI_RES_LOSSLESS", "HiRes (24-bit up to 192 kHz)", false),
+            ]
+        );
     }
 }

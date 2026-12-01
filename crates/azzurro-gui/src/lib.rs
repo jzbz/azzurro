@@ -16379,7 +16379,7 @@ async fn run_commands(
                 tokio::spawn(async move {
                     ticket.wait().await;
                     match client.submit_form(&form, &values, &submit).await {
-                        Ok(body) => {
+                        Ok(bluos::FormReply::Page(body)) => {
                             // The answer is another page: the same form with a
                             // message when something was wrong, the next step's
                             // form when it was right. Following it is what lets one
@@ -16411,6 +16411,16 @@ async fn run_commands(
                                     close_answered_form(&backend, id, opened);
                                     backend.publish_pane();
                                 }
+                            }
+                        }
+                        Ok(bluos::FormReply::Redirect(url)) => {
+                            // OAuth sign-in: the player redirected to the
+                            // service's authorization page (directly or via
+                            // `sovi://redirect`). Hand it to the desktop
+                            // browser if this form is still showing.
+                            if close_form(&backend, id, opened) {
+                                backend.publish_pane();
+                                open_in_browser(&backend.ui, url).await;
                             }
                         }
                         Err(e) => say(&backend.ui, format!("{}: {e}", submit.label)),
@@ -27498,6 +27508,75 @@ mod selection_tests {
                 .find(|row| row.control == "password"),
             _ => None,
         }
+    }
+
+    /// Clicking Login on an OAuth service opens the external authorization URL
+    /// in the desktop browser (including unwrapping `sovi://redirect?href=…`)
+    /// and closes the form back to the Services list.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oauth_form_submit_opens_browser_and_closes_form() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _browser = watching_the_browser().await;
+        let (backend, player, _other) = two_players().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_addr = listener.local_addr().unwrap();
+        let _web = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let response = "HTTP/1.1 303 See Other\r\n\
+                        Location: sovi://redirect?href=https%3A%2F%2Faccounts.google.com%2Fo%2Foauth2%2Fauth%3Fstate%3D1&external=1\r\n\
+                        Content-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let id = player.id();
+        {
+            let mut browsing = backend.browsing.lock().unwrap();
+            browsing.show(Pane::Web(id, WebPage::Services(Vec::new())));
+        }
+        let form = bluos::forms::Form {
+            action: format!("http://127.0.0.1:{}/credentials", web_addr.port()),
+            post: true,
+            fields: Vec::new(),
+            hidden: BTreeMap::from([("service".to_owned(), "YTM".to_owned())]),
+            submits: vec![bluos::forms::Submit {
+                name: "login".to_owned(),
+                label: "Login".to_owned(),
+            }],
+        };
+        show_form(
+            &backend,
+            id,
+            Replacing::Page,
+            "YouTube Music".to_owned(),
+            form,
+            String::new(),
+        )
+        .expect("OAuth form opened over Services");
+
+        let _ = backend.commands.send(Command::FormPress(0));
+        until("the OAuth URL to be handed to the browser", || {
+            !OPENED_IN_BROWSER.lock().unwrap().is_empty()
+        })
+        .await;
+
+        assert_eq!(
+            *OPENED_IN_BROWSER.lock().unwrap(),
+            vec!["https://accounts.google.com/o/oauth2/auth?state=1".to_owned()]
+        );
+        assert!(
+            matches!(
+                backend.browsing.lock().unwrap().pane,
+                Pane::Web(owner, WebPage::Services(_)) if owner == id
+            ),
+            "submitting an OAuth form closes it back to the Services list"
+        );
     }
 
     /// Escape in the field that asks for a playlist name gives up on the name.
