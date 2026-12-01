@@ -34,6 +34,8 @@ export component IconButton inherits Rectangle {
     // the thing you press without looking.
     in property <bool> primary: false;
     in property <bool> active: false;
+    // Subtle circular glass frame for chrome controls like Back and Close.
+    in property <bool> framed: false;
     in property <length> size: 34px;
     in property <length> glyph-size: 17px;
     in property <brush> tint: Theme.dim;
@@ -85,10 +87,18 @@ export component IconButton inherits Rectangle {
     background: !root.enabled
         ? (root.primary ? Theme.raised : transparent)
         : (root.primary
-            ? (touch.pressed ? Theme.accent-hover : Theme.accent)
+            ? (touch.pressed ? Theme.accent-hover : Theme.play-grad)
             : (root.active
                 ? Theme.accent-soft
-                : (touch.pressed ? Theme.pressed : (touch.has-hover ? Theme.hover : transparent))));
+                : (touch.pressed
+                    ? Theme.pressed
+                    : (touch.has-hover
+                        ? Theme.hover
+                        : (root.framed ? Theme.glass-surface : transparent)))));
+    border-width: root.framed && root.enabled && !root.primary ? 1px : 0px;
+    border-color: touch.has-hover ? Theme.border-strong : Theme.border;
+    drop-shadow-blur: root.primary && root.enabled ? 16px : 0px;
+    drop-shadow-color: Theme.play-glow;
 
     // Short enough not to lag the pointer, long enough not to flicker on a
     // list where the pointer crosses several rows at once.
@@ -162,8 +172,8 @@ export component PillButton inherits Rectangle {
     border-radius: Theme.radius-small;
 
     background: root.primary
-        ? (touch.pressed ? Theme.accent-hover : Theme.accent)
-        : (touch.pressed ? Theme.pressed : (touch.has-hover ? Theme.hover : transparent));
+        ? (touch.pressed ? Theme.accent-hover : Theme.play-grad)
+        : (touch.pressed ? Theme.pressed : (touch.has-hover ? Theme.hover : Theme.glass-surface));
     // The ring says where the keyboard is. On a plain button the accent reads
     // against the card it sits on; on a primary one that would be the accent
     // drawn on the accent, so the ring there is the button's own ink. Slint
@@ -171,7 +181,9 @@ export component PillButton inherits Rectangle {
     border-width: keys.has-focus ? 2px : (root.primary ? 0px : 1px);
     border-color: keys.has-focus
         ? (root.primary ? Theme.accent-ink : Theme.accent)
-        : Theme.border;
+        : Theme.border-strong;
+    drop-shadow-blur: root.primary && root.enabled ? 12px : 0px;
+    drop-shadow-color: Theme.play-glow;
     animate background { duration: Theme.quick; easing: ease-out; }
     opacity: root.enabled ? 1.0 : 0.35;
 
@@ -543,6 +555,9 @@ export component Scrubber inherits Rectangle {
     // on the way to the buttons beside it and a stray click is a room suddenly
     // at full volume. With this off the bar still drags, but only deliberately.
     in property <bool> jump-to-click: true;
+    // Keep the handle visible at rest for volume rails so the level reads at a
+    // glance without blocking the middle of the bar.
+    in property <bool> always-handle: false;
     // What this one is a scrubber for. Two of them exist and they are not
     // interchangeable — one is a position in a song and the other is a room's
     // volume — so the name comes from the call site.
@@ -604,16 +619,20 @@ export component Scrubber inherits Rectangle {
         }
     }
 
-    // The handle appears on hover or while dragging. At rest the bar is a
-    // line, which is all it needs to be.
+    // The handle appears on hover or while dragging (or stays visible on
+    // volume rails when `always-handle` is set).
     Rectangle {
-        x: track.width * root.shown - self.width / 2;
+        x: Math.clamp(track.width * root.shown - self.width / 2, 0px, Math.max(0px, track.width - self.width));
         y: (parent.height - self.height) / 2;
         width: 11px;
         height: 11px;
         border-radius: self.height / 2;
-        background: Theme.accent;
-        opacity: root.enabled && (touch.has-hover || root.dragging) ? 1.0 : 0.0;
+        background: root.always-handle ? #ffffff : Theme.accent;
+        border-width: root.always-handle ? 1px : 0px;
+        border-color: Theme.border-strong;
+        drop-shadow-blur: root.always-handle ? 4px : 6px;
+        drop-shadow-color: root.always-handle ? #0000004d : Theme.play-glow;
+        opacity: root.enabled && (root.always-handle || touch.has-hover || root.dragging) ? 1.0 : 0.0;
         animate opacity { duration: Theme.quick; }
 
         // The same glide the fill has. Without it the handle stepped once a
@@ -717,8 +736,8 @@ export component Level inherits HorizontalLayout {
         IconButton {
             glyph: Icons.less;
             label: "Quieter";
-            size: 22px;
-            glyph-size: 12px;
+            size: 20px;
+            glyph-size: 11px;
             enabled: root.enabled && !root.muted;
             clicked => { root.changed(Math.max(0, root.value - root.step)); }
         }
@@ -728,50 +747,15 @@ export component Level inherits HorizontalLayout {
         alignment: center;
         horizontal-stretch: 1;
 
-        // The reading rides on the middle of the bar rather than trailing it.
-        // Off to one side it was a loose number with nothing to belong to; on
-        // the bar it reads as the bar's own label. It carries no touch area of
-        // its own, so a drag straight through the middle still reaches the
-        // scrubber underneath.
-        Rectangle {
-            height: 18px;
-
-            bar := Scrubber {
-                width: 100%;
-                y: (parent.height - self.height) / 2;
-                // The buttons either side are how this is meant to be set; the
-                // bar is for a deliberate drag, not for a passing click.
-                jump-to-click: false;
-                label: "Volume";
-                enabled: root.enabled && !root.muted;
-                value: root.value / 100;
-                seek(fraction) => { root.changed(Math.round(fraction * 100)); }
-            }
-
-            Rectangle {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                // Fixed, not measured. This pill is centered on its own width,
-                // so sizing it to the number made it grow from both edges and
-                // re-center on every step — a 13px pulse under the pointer
-                // through the whole of a drag, which is the second-most-used
-                // interaction in the app. 32px holds "100" at this size.
-                width: 32px;
-                height: 17px;
-                border-radius: self.height / 2;
-                background: Theme.surface;
-                border-width: 1px;
-                border-color: Theme.border;
-
-                reading := Text {
-                    text: root.muted ? "\u{2014}" : root.value;
-                    font-size: Theme.micro-size;
-                    font-weight: 600;
-                    color: root.muted ? Theme.faint : Theme.dim;
-                    vertical-alignment: center;
-                    horizontal-alignment: center;
-                }
-            }
+        bar := Scrubber {
+            // The buttons either side are how this is meant to be set; the
+            // bar is for a deliberate drag, not for a passing click.
+            jump-to-click: false;
+            always-handle: true;
+            label: "Volume";
+            enabled: root.enabled && !root.muted;
+            value: root.value / 100;
+            seek(fraction) => { root.changed(Math.round(fraction * 100)); }
         }
     }
 
@@ -781,11 +765,23 @@ export component Level inherits HorizontalLayout {
         IconButton {
             glyph: Icons.add;
             label: "Louder";
-            size: 22px;
-            glyph-size: 12px;
+            size: 20px;
+            glyph-size: 11px;
             enabled: root.enabled && !root.muted;
             clicked => { root.changed(Math.min(100, root.value + root.step)); }
         }
+    }
+
+    // Fixed width holding "100" so the slider never shifts sideways while
+    // dragging across 9 -> 10 or 99 -> 100.
+    Text {
+        width: 24px;
+        text: root.muted ? "\u{2014}" : root.value;
+        font-size: Theme.small-size;
+        font-weight: 600;
+        color: root.muted ? Theme.faint : Theme.dim;
+        vertical-alignment: center;
+        horizontal-alignment: right;
     }
 
 }
@@ -797,7 +793,7 @@ export component Level inherits HorizontalLayout {
 // where it catches the light at its edge.
 export component Panel inherits Rectangle {
     background: Theme.glass;
-    border-radius: Theme.radius;
+    border-radius: Theme.radius-panel;
     border-width: 1px;
     border-color: Theme.border;
     clip: true;
@@ -806,7 +802,7 @@ export component Panel inherits Rectangle {
         y: 0;
         height: 1px;
         background: Theme.rim;
-        opacity: 0.5;
+        opacity: 0.65;
     }
 }
 
@@ -819,6 +815,9 @@ export component Artwork inherits Rectangle {
     // whatever shape its designer chose, and cropping one cuts the name in
     // half. Rows that may show either ask for `contain`.
     in property <bool> crop: true;
+    // 1px specular inner rim so dark album sleeves separate cleanly from dark
+    // glass surfaces.
+    in property <bool> rim: true;
     // The well behind the art, for the moment before it arrives.
     //
     // A parameter because Home puts inputs and albums on one shelf: the input
@@ -858,6 +857,15 @@ export component Artwork inherits Rectangle {
         opacity: root.source.width > 0 ? 1.0 : 0.0;
         animate opacity { duration: Theme.settle; easing: ease-out; }
     }
+
+    if root.rim && root.source.width > 0: Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: root.corner;
+        background: transparent;
+        border-width: 1px;
+        border-color: Theme.art-rim;
+    }
 }
 
 // A small label that carries state — "Leading 2 players", "unreachable".
@@ -866,10 +874,12 @@ export component Badge inherits Rectangle {
     in property <brush> tint: Theme.dim;
     in property <image> glyph;
 
-    height: 18px;
+    height: 20px;
     width: row.preferred-width + 14px;
     border-radius: self.height / 2;
-    background: Theme.raised;
+    background: Theme.glass-surface;
+    border-width: 1px;
+    border-color: Theme.border;
 
     row := HorizontalLayout {
         alignment: center;
@@ -906,25 +916,26 @@ export component WideButton inherits Rectangle {
     accessible-action-default => { root.clicked(); }
 
     horizontal-stretch: 1;
-    height: 46px;
-    border-radius: Theme.radius;
+    height: 38px;
+    border-radius: Theme.radius-small;
     border-width: 1px;
-    border-color: Theme.border;
+    border-color: Theme.border-strong;
     background: touch.pressed
         ? Theme.pressed
-        : (touch.has-hover ? Theme.hover : Theme.raised);
+        : (touch.has-hover ? Theme.hover : Theme.glass-surface);
+    animate background { duration: Theme.quick; easing: ease-out; }
 
     HorizontalLayout {
         alignment: center;
-        spacing: Theme.tight;
+        spacing: 6px;
 
         VerticalLayout {
             alignment: center;
             Icon {
                 glyph: root.glyph;
-                tint: Theme.dim;
-                width: 16px;
-                height: 16px;
+                tint: touch.has-hover ? Theme.text : Theme.dim;
+                width: 15px;
+                height: 15px;
             }
         }
 
@@ -936,8 +947,8 @@ export component WideButton inherits Rectangle {
                 text: root.label;
                 font-size: Theme.micro-size;
                 font-weight: 600;
-                letter-spacing: 0.6px;
-                color: Theme.dim;
+                letter-spacing: 0.7px;
+                color: touch.has-hover ? Theme.text : Theme.dim;
                 vertical-alignment: center;
             }
         }

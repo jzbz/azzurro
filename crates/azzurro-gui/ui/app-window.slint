@@ -660,38 +660,53 @@ component NavRow inherits Rectangle {
         }
     }
 
-    height: root.entry.header ? 34px : 40px;
-    background: root.entry.selected
-        ? Theme.selected
-        : (touch.has-hover && !root.entry.header ? Theme.hover : transparent);
-    animate background { duration: Theme.quick; easing: ease-out; }
+    height: root.entry.header ? 32px : 38px;
+    background: transparent;
 
     touch := TouchArea {
         enabled: !root.entry.header;
         clicked => { root.activate(); }
     }
 
-    // The selected entry carries a rule down its left edge, the way the
-    // official controller marks the service you are looking at.
-    Rectangle {
-        x: 0;
-        width: 3px;
-        height: parent.height - 12px;
-        y: 6px;
-        background: Theme.accent;
-        opacity: root.entry.selected ? 1.0 : 0.0;
-        animate opacity { duration: Theme.quick; }
+    if !root.entry.header: Rectangle {
+        x: Theme.gap;
+        y: 1px;
+        width: parent.width - 2 * Theme.gap;
+        height: parent.height - 2px;
+        border-radius: Theme.radius-small;
+        background: root.entry.selected
+            ? Theme.selected
+            : (touch.has-hover ? Theme.hover : transparent);
+        border-width: 1px;
+        border-color: root.entry.selected ? Theme.border-strong : transparent;
+        animate background { duration: Theme.quick; easing: ease-out; }
+
+        // Inset accent pill bar on the left edge of the active selection.
+        Rectangle {
+            x: 0;
+            width: 3px;
+            height: parent.height - 14px;
+            y: 7px;
+            border-radius: 1.5px;
+            background: Theme.accent;
+            opacity: root.entry.selected ? 1.0 : 0.0;
+            animate opacity { duration: Theme.quick; }
+        }
     }
 
     if root.entry.header: HorizontalLayout {
         padding-left: Theme.room;
-        padding-right: Theme.gap;
+        padding-right: Theme.pad;
+        padding-top: 6px;
 
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 1;
 
-            SectionLabel { prose: true; text: root.entry.label; }
+            SectionLabel {
+                text: root.entry.label.to-uppercase();
+                letter-spacing: 1.1px;
+            }
         }
 
         if root.entry.action != "": VerticalLayout {
@@ -703,7 +718,7 @@ component NavRow inherits Rectangle {
                 border-radius: self.height / 2;
                 background: menu.pressed
                     ? Theme.pressed
-                    : (menu.has-hover ? Theme.hover : transparent);
+                    : (menu.has-hover ? Theme.hover : Theme.glass-surface);
                 border-width: 1px;
                 border-color: Theme.border;
                 animate background { duration: Theme.quick; easing: ease-out; }
@@ -735,9 +750,9 @@ component NavRow inherits Rectangle {
     }
 
     if !root.entry.header: HorizontalLayout {
-        padding-left: Theme.room;
-        padding-right: Theme.pad;
-        spacing: Theme.pad;
+        padding-left: Theme.room + 2px;
+        padding-right: Theme.pad + 4px;
+        spacing: 10px;
 
         VerticalLayout {
             alignment: center;
@@ -745,21 +760,22 @@ component NavRow inherits Rectangle {
             if root.entry.is-glyph: Icon {
                 glyph: root.entry.cover;
                 tint: root.entry.selected ? Theme.accent : Theme.dim;
-                width: 19px;
-                height: 19px;
+                width: 17px;
+                height: 17px;
             }
 
             if !root.entry.is-glyph: Image {
                 source: root.entry.cover;
                 image-fit: contain;
-                width: 19px;
-                height: 19px;
+                width: 17px;
+                height: 17px;
             }
         }
 
         Text {
             text: root.entry.label;
-            font-size: Theme.title-size;
+            font-size: Theme.body-size + 0.5px;
+            font-weight: root.entry.selected ? 600 : 400;
             color: root.entry.selected ? Theme.text : Theme.dim;
             vertical-alignment: center;
             overflow: elide;
@@ -797,10 +813,12 @@ component DeviceCard inherits Rectangle {
     accessible-item-selected: root.selected;
     accessible-action-default => { root.picked(); }
 
-    border-radius: Theme.radius-small;
+    border-radius: Theme.radius;
     background: root.selected
         ? Theme.selected
-        : (touch.has-hover ? Theme.hover : transparent);
+        : (touch.has-hover ? Theme.hover : Theme.glass-surface);
+    border-width: 1px;
+    border-color: root.selected ? Theme.border-strong : Theme.border;
     animate background { duration: Theme.quick; easing: ease-out; }
 
     touch := TouchArea {
@@ -859,6 +877,15 @@ component DeviceCard inherits Rectangle {
                     height: 100%;
                     opacity: root.cover.width > 0 ? 1.0 : 0.0;
                     animate opacity { duration: Theme.settle; easing: ease-out; }
+                }
+
+                if root.cover.width > 0: Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    border-radius: Theme.radius-art;
+                    background: transparent;
+                    border-width: 1px;
+                    border-color: Theme.art-rim;
                 }
             }
 
@@ -1480,11 +1507,19 @@ component BrowseRowView inherits Rectangle {
         }
     }
 
+    // Album track rows carry a track number and no unique cover art; omit the
+    // repeated generic music-note tile so the tracklist stays crisp and airy.
+    property <bool> numbered-track: root.entry.track != "" && root.entry.is-glyph;
+
     height: root.entry.heading ? 30px : 52px;
     border-radius: Theme.radius-small;
     background: (root.entry.heading || !root.entry.actionable)
         ? transparent
-        : (touch.has-hover ? Theme.hover : transparent);
+        : (root.entry.playing
+            ? Theme.selected
+            : (touch.has-hover ? Theme.hover : transparent));
+    border-width: root.entry.playing && !root.entry.heading ? 1px : 0px;
+    border-color: Theme.border;
     animate background { duration: Theme.quick; easing: ease-out; }
 
     touch := TouchArea {
@@ -1522,25 +1557,45 @@ component BrowseRowView inherits Rectangle {
     }
 
     if !root.entry.heading: HorizontalLayout {
-        padding-left: Theme.gap;
-        padding-right: Theme.gap;
-        spacing: Theme.gap;
+        padding-left: Theme.pad;
+        padding-right: Theme.pad;
+        spacing: Theme.pad;
 
         // Its place on the record, where the screen is about one record.
+        // Shows the sounding wave while playing, or play on hover when it is a
+        // numbered album track without a cover tile beside it.
         if root.entry.track != "": VerticalLayout {
             alignment: center;
+            width: 24px;
 
-            Text {
+            if root.numbered-track && root.entry.playing: Icon {
+                x: (parent.width - self.width) / 2;
+                glyph: Icons.sounding;
+                tint: Theme.accent;
+                width: 15px;
+                height: 15px;
+            }
+
+            if root.numbered-track && !root.entry.playing && root.entry.plays && touch.has-hover: Icon {
+                x: (parent.width - self.width) / 2 + 1px;
+                glyph: Icons.play;
+                tint: Theme.text;
+                width: 13px;
+                height: 13px;
+            }
+
+            if !(root.numbered-track && (root.entry.playing || (root.entry.plays && touch.has-hover))): Text {
                 text: root.entry.track;
                 font-size: Theme.small-size;
-                color: Theme.faint;
+                font-weight: root.entry.playing ? 600 : 400;
+                color: root.entry.playing ? Theme.accent : Theme.faint;
                 horizontal-alignment: right;
                 vertical-alignment: center;
-                width: 20px;
+                width: 24px;
             }
         }
 
-        VerticalLayout {
+        if !root.numbered-track: VerticalLayout {
             alignment: center;
 
             // A box of a fixed size holding whichever of the two the row has,
@@ -1564,13 +1619,15 @@ component BrowseRowView inherits Rectangle {
                     // albums drew two different tiles for the same thing —
                     // most visible on Home, where they sit side by side.
                     border-radius: Theme.radius-art;
-                    background: Theme.raised;
+                    background: Theme.glass-surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
 
                     Icon {
                         glyph: root.entry.cover;
                         tint: root.entry.playing ? Theme.accent : Theme.dim;
-                        width: 19px;
-                        height: 19px;
+                        width: 18px;
+                        height: 18px;
                     }
                 }
 
@@ -1593,7 +1650,7 @@ component BrowseRowView inherits Rectangle {
                 // The cover is too small here for a disc the way a tile has
                 // one, so the whole of it dims and the glyph sits on that.
                 if root.entry.plays && !root.entry.playing: Rectangle {
-                    border-radius: 5px;
+                    border-radius: Theme.radius-art;
                     background: #000000b8;
                     opacity: touch.has-hover ? 1.0 : 0.0;
                     animate opacity { duration: Theme.quick; easing: ease-out; }
@@ -1619,7 +1676,10 @@ component BrowseRowView inherits Rectangle {
             Text {
                 text: root.entry.title;
                 font-size: Theme.body-size;
-                color: root.entry.actionable ? Theme.text : Theme.dim;
+                font-weight: root.entry.playing ? 600 : 400;
+                color: root.entry.playing
+                    ? Theme.accent
+                    : (root.entry.actionable ? Theme.text : Theme.dim);
                 overflow: elide;
             }
 
@@ -1639,7 +1699,7 @@ component BrowseRowView inherits Rectangle {
                 height: 18px;
                 width: grade.preferred-width + 12px;
                 border-radius: 4px;
-                background: Theme.raised;
+                background: Theme.glass-surface;
                 border-width: 1px;
                 border-color: Theme.border;
 
@@ -1758,22 +1818,41 @@ component BrowseTile inherits Rectangle {
             // Matched to the artwork it clips. At 7px against the cover's 8px
             // the parent was the rounder of the two, so it shaved the corners
             // off every sleeve on a shelf.
-            border-radius: 8px;
-            background: Theme.raised;
+            border-radius: 10px;
+            background: root.entry.is-glyph ? Theme.glass-surface : Theme.raised;
+            border-width: root.entry.is-glyph ? 1px : 0px;
+            border-color: Theme.border;
+            drop-shadow-blur: 14px;
+            drop-shadow-offset-y: 5px;
+            drop-shadow-color: Theme.dark ? #00000048 : #0f172a18;
             clip: true;
 
-            if root.entry.is-glyph: Icon {
-                glyph: root.entry.cover;
-                tint: root.entry.playing ? Theme.accent : Theme.dim;
-                width: 38px;
-                height: 38px;
+            if root.entry.is-glyph: Rectangle {
+                y: 0;
+                height: 1px;
+                background: Theme.rim;
+                opacity: 0.55;
+            }
+
+            if root.entry.is-glyph: Rectangle {
+                width: 48px;
+                height: 48px;
+                border-radius: 12px;
+                background: Theme.accent-soft;
+
+                Icon {
+                    glyph: root.entry.cover;
+                    tint: Theme.accent;
+                    width: 24px;
+                    height: 24px;
+                }
             }
 
             if !root.entry.is-glyph: Artwork {
                 well: Theme.raised;
                 source: root.entry.cover;
                 fallback: Icons.track;
-                corner: 8px;
+                corner: 10px;
                 width: parent.width;
                 height: parent.height;
                 crop: false;
@@ -1857,16 +1936,18 @@ component BrowseTile inherits Rectangle {
             if root.entry.playing: Rectangle {
                 x: parent.width - self.width - 6px;
                 y: parent.height - self.height - 6px;
-                width: 22px;
-                height: 22px;
+                width: 26px;
+                height: 26px;
                 border-radius: self.height / 2;
-                background: Theme.accent;
+                background: #0a0e14cc;
+                border-width: 1px;
+                border-color: #ffffff30;
 
                 Icon {
                     glyph: Icons.sounding;
-                    tint: Theme.accent-ink;
-                    width: 11px;
-                    height: 11px;
+                    tint: Theme.accent;
+                    width: 13px;
+                    height: 13px;
                 }
             }
         }
@@ -2214,28 +2295,34 @@ component BrowseItemView inherits VerticalLayout {
     // The heading over a section. Its own item, sitting above the rows it
     // names rather than wrapping them.
     if root.item.kind == 4: HorizontalLayout {
-        padding-left: Theme.pad;
-        padding-right: Theme.pad;
-        padding-top: Theme.tight;
+        padding-left: Theme.room;
+        padding-right: Theme.room;
+        padding-top: Theme.pad;
         padding-bottom: Theme.tight;
 
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 1;
 
-            SectionLabel { prose: true; text: root.item.title; }
+            Text {
+                text: root.item.title;
+                font-size: Theme.title-size;
+                font-weight: 600;
+                color: Theme.text;
+                overflow: elide;
+            }
         }
 
         if root.item.action != "": VerticalLayout {
             alignment: center;
 
             Rectangle {
-                height: 22px;
+                height: 24px;
                 width: more.preferred-width + 20px;
-                border-radius: Theme.radius-small;
+                border-radius: self.height / 2;
                 background: shelf.pressed
                     ? Theme.pressed
-                    : (shelf.has-hover ? Theme.hover : transparent);
+                    : (shelf.has-hover ? Theme.hover : Theme.glass-surface);
                 border-width: 1px;
                 border-color: Theme.border;
                 animate background { duration: Theme.quick; easing: ease-out; }
@@ -2245,7 +2332,7 @@ component BrowseItemView inherits VerticalLayout {
                     text: root.item.action;
                     font-size: Theme.micro-size;
                     font-weight: 600;
-                    letter-spacing: 0.6px;
+                    letter-spacing: 0.5px;
                     color: shelf.has-hover ? Theme.text : Theme.dim;
                     vertical-alignment: center;
                     horizontal-alignment: center;
@@ -2267,38 +2354,53 @@ component BrowseItemView inherits VerticalLayout {
     // controller: the alternative is a wall of covers that pushes everything
     // below it off the screen. One item, tiles and all, for the same reason
     // the chip strip is: it is as wide as the pane and no taller than a tile.
-    if root.item.kind == 1: Flickable {
-        // As tall as the tiles need, not a fixed figure. A shelf of inputs has
-        // no subtitles and so wants less than one of records; asking the tiles
-        // is how the two stay right without the number being written twice.
+    if root.item.kind == 1: Rectangle {
         height: tiles.preferred-height;
-        content-width: root.item.tiles.length * 128px + 2 * Theme.pad;
-        content-height: self.height;
+        clip: true;
 
-        tiles := HorizontalLayout {
-            accessible-role: list;
-            accessible-item-count: root.item.tiles.length;
-            x: Theme.pad;
-            width: root.item.tiles.length * 128px;
-            height: self.preferred-height;
-            alignment: start;
+        shelf-scroll := Flickable {
+            width: 100%;
+            height: 100%;
+            // As tall as the tiles need, not a fixed figure. A shelf of inputs has
+            // no subtitles and so wants less than one of records; asking the tiles
+            // is how the two stay right without the number being written twice.
+            content-width: root.item.tiles.length * 128px + 2 * Theme.pad;
+            content-height: self.height;
 
-            // Top-aligned rather than left to the layout's own cross-axis
-            // placement. A shelf can mix a tile that has a subtitle with one
-            // that has not — Recently Played holds both records and artists —
-            // and those are now different heights, so without this the shorter
-            // one could sit centered and its cover would ride below its
-            // neighbors'.
-            for entry[i] in root.item.tiles: VerticalLayout {
+            tiles := HorizontalLayout {
+                accessible-role: list;
+                accessible-item-count: root.item.tiles.length;
+                x: Theme.pad;
+                width: root.item.tiles.length * 128px;
+                height: self.preferred-height;
                 alignment: start;
 
-                BrowseTile {
-                    entry: entry;
-                    accessible-item-index: i;
-                    activate => { root.activate(entry.index); }
-                    open-menu(y, right) => { root.open-menu(entry.index, y, right); }
+                // Top-aligned rather than left to the layout's own cross-axis
+                // placement. A shelf can mix a tile that has a subtitle with one
+                // that has not — Recently Played holds both records and artists —
+                // and those are now different heights, so without this the shorter
+                // one could sit centered and its cover would ride below its
+                // neighbors'.
+                for entry[i] in root.item.tiles: VerticalLayout {
+                    alignment: start;
+
+                    BrowseTile {
+                        entry: entry;
+                        accessible-item-index: i;
+                        activate => { root.activate(entry.index); }
+                        open-menu(y, right) => { root.open-menu(entry.index, y, right); }
+                    }
                 }
             }
+        }
+
+        // Soft edge fade when more tiles sit off to the right.
+        if shelf-scroll.content-width > shelf-scroll.width
+            && shelf-scroll.content-x > shelf-scroll.width - shelf-scroll.content-width + 4px: Rectangle {
+            x: parent.width - self.width;
+            width: 52px;
+            height: parent.height;
+            background: @linear-gradient(90deg, transparent 0%, Theme.shelf-fade 100%);
         }
     }
 }
@@ -2830,19 +2932,31 @@ export component AppWindow inherits Window {
         ? root.devices[root.selected]
         : { name: "", now-playing: "", service: "" };
 
-    // The ground everything else is translucent over.
+    // The ground everything else floats over.
     Rectangle {
         background: @linear-gradient(155deg,
             Theme.backdrop-top 0%,
-            Theme.backdrop-bottom 68%);
+            Theme.backdrop-bottom 100%);
     }
 
-    // The record's own color, spread wide and soft. Behind the panels rather
-    // than inside one, so it tints the whole window through them.
+    // Subtle ambient accent bloom in the lower-left so the floating glass
+    // panels always sit over a luminous atmospheric field.
+    Rectangle {
+        x: -parent.width * 0.25;
+        y: parent.height * 0.35;
+        width: parent.width * 0.85;
+        height: parent.width * 0.85;
+        background: @radial-gradient(circle,
+            Theme.dark ? #1c609e38 : #389ada24 0%,
+            transparent 64%);
+    }
+
+    // The record's own color, spread wide and soft. Behind the floating panels
+    // rather than inside one, so it tints the whole window through them.
     Rectangle {
         background: @radial-gradient(circle,
-            root.cover-tint.with-alpha(0.30) 0%,
-            root.cover-tint.with-alpha(0.10) 38%,
+            root.cover-tint.with-alpha(Theme.dark ? 0.38 : 0.20) 0%,
+            root.cover-tint.with-alpha(Theme.dark ? 0.14 : 0.08) 40%,
             transparent 72%);
         opacity: root.has-tint ? 1.0 : 0.0;
         animate opacity { duration: Theme.ambient; easing: ease-out; }
@@ -3158,36 +3272,55 @@ export component AppWindow inherits Window {
             }
         }
 
+        VerticalLayout {
+            vertical-stretch: 1;
+            padding: Theme.gutter;
+            spacing: Theme.gutter;
+
         HorizontalLayout {
             vertical-stretch: 1;
 
-            // Navigation. Everything in it above the players comes from the
-            // player itself: the screens it says it has, then the inputs and
-            // services off its own Sources screen.
+            // Navigation. Floating translucent glass card separated from the
+            // browse canvas by `Theme.gutter`.
             Rectangle {
                 width: 268px;
+                border-radius: Theme.radius-panel;
                 background: Theme.glass;
+                border-width: 1px;
+                border-color: Theme.border;
                 clip: true;
 
-                Rectangle { x: parent.width - 1px; width: 1px; background: Theme.border; }
+                Rectangle {
+                    y: 0;
+                    height: 1px;
+                    background: Theme.rim;
+                    opacity: 0.65;
+                }
 
                 VerticalLayout {
                     padding-top: Theme.room;
-                    spacing: Theme.gap;
+                    padding-bottom: Theme.gap;
+                    spacing: Theme.tight;
 
                     HorizontalLayout {
                         padding-left: Theme.room;
                         padding-right: Theme.pad;
+                        padding-bottom: Theme.tight;
                         spacing: 10px;
 
                         VerticalLayout {
                             alignment: center;
 
-                            Icon {
-                                glyph: Icons.brand;
-                                tint: Theme.accent;
+                            Rectangle {
                                 width: 32px;
                                 height: 32px;
+
+                                Icon {
+                                    glyph: Icons.brand;
+                                    tint: Theme.accent;
+                                    width: 30px;
+                                    height: 30px;
+                                }
                             }
                         }
 
@@ -3229,6 +3362,19 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    // Hairline divider separating sources from app utility views.
+                    HorizontalLayout {
+                        padding-left: Theme.room;
+                        padding-right: Theme.room;
+                        padding-top: Theme.tight;
+                        padding-bottom: Theme.tight;
+
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.border;
+                        }
+                    }
+
                     // Where the official controller keeps them: below
                     // everything the player describes, above nothing.
                     // Above Settings, because it is music rather than
@@ -3266,50 +3412,67 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // What you are browsing.
+            // Gutter between the floating sidebar and main canvas.
+            Rectangle { width: Theme.gutter; }
+
+            // What you are browsing: floating glass canvas with top rim light.
             Rectangle {
                 // The column that grows. The sidebar and the queue are both a
                 // fixed width, so without this the middle takes whatever it
                 // happens to prefer and the rest of the window stays empty —
                 // which is what a wider default window made obvious.
                 horizontal-stretch: 1;
-                background: transparent;
+                border-radius: Theme.radius-panel;
+                background: Theme.glass-canvas;
+                border-width: 1px;
+                border-color: Theme.border;
                 clip: true;
+
+                Rectangle {
+                    y: 0;
+                    height: 1px;
+                    background: Theme.rim;
+                    opacity: 0.55;
+                }
 
                 VerticalLayout {
                     padding-top: Theme.pad;
 
                     HorizontalLayout {
-                        padding-left: Theme.pad;
-                        padding-right: Theme.pad;
-                        padding-bottom: Theme.pad;
+                        padding-left: Theme.room;
+                        padding-right: Theme.room;
+                        padding-bottom: Theme.gap;
                         spacing: Theme.gap;
 
-                        IconButton {
-                            glyph: Icons.back;
-                            label: "Back";
-                            size: 30px;
-                            glyph-size: 17px;
-                            enabled: root.browse-can-go-back;
-                            opacity: root.browse-can-go-back ? 1.0 : 0.0;
-                            clicked => { root.browse-back(); }
+                        if root.browse-can-go-back: VerticalLayout {
+                            alignment: center;
+
+                            IconButton {
+                                glyph: Icons.back;
+                                label: "Back";
+                                framed: true;
+                                size: 30px;
+                                glyph-size: 16px;
+                                enabled: root.browse-can-go-back;
+                                clicked => { root.browse-back(); }
+                            }
                         }
 
                         Text {
-                            text: root.browse-title;
-                            font-size: Theme.heading-size;
+                            // Avoid duplicating the album title when the hero
+                            // block immediately below already renders it large.
+                            text: root.browse-pane
+                                && root.browse-header-title != ""
+                                && root.browse-title == root.browse-header-title
+                                ? ""
+                                : root.browse-title;
+                            font-size: root.browse-can-go-back ? Theme.heading-size : 20px;
                             font-weight: 600;
                             color: Theme.text;
-                            horizontal-alignment: center;
+                            horizontal-alignment: left;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                             overflow: elide;
-                        }
-
-                        // Keeps the title centered against the back button
-                        // when there is no picker to balance it.
-                        if !root.browse-pane || root.browse-selector.length == 0: Rectangle {
-                            width: 30px;
                         }
 
                         if root.browse-pane && root.browse-selector.length > 0: VerticalLayout {
@@ -3318,12 +3481,12 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 height: 30px;
                                 width: chosen.preferred-width + 54px;
-                                border-radius: Theme.radius-small;
+                                border-radius: self.height / 2;
                                 background: swap.pressed
                                     ? Theme.pressed
-                                    : (swap.has-hover ? Theme.hover : transparent);
+                                    : (swap.has-hover ? Theme.hover : Theme.glass-surface);
                                 border-width: 1px;
-                                border-color: Theme.border;
+                                border-color: Theme.border-strong;
                                 animate background { duration: Theme.quick; easing: ease-out; }
 
                                 HorizontalLayout {
@@ -3774,10 +3937,13 @@ export component AppWindow inherits Window {
                         Artwork {
                             source: root.browse-header-cover;
                             fallback: Icons.album;
-                            corner: 10px;
+                            corner: 12px;
                             preferred-width: 160px;
                             max-width: 160px;
                             height: self.width;
+                            drop-shadow-blur: 24px;
+                            drop-shadow-offset-y: 10px;
+                            drop-shadow-color: Theme.dark ? #00000066 : #0f172a24;
                         }
 
                         VerticalLayout {
@@ -4203,7 +4369,7 @@ export component AppWindow inherits Window {
                     // there is no player to have volunteered one, and a first
                     // run otherwise showed an empty pane for twelve seconds and
                     // then an empty pane for good.
-                    if root.devices.length == 0: EmptyState {
+                    if root.devices.length == 0 && root.browse-pane: EmptyState {
                         vertical-stretch: 1;
                         working: root.looking-for-players;
                         glyph: root.looking-for-players ? Icons.rescan : Icons.player;
@@ -4718,9 +4884,16 @@ export component AppWindow inherits Window {
                         scroll-event(e) => { return accept; }
                     }
 
-                    if fade.visible: Rectangle {
+                    if fade.visible: np-stage := Rectangle {
                     background: Theme.bg;
+                    border-radius: Theme.radius-panel;
                     clip: true;
+
+                    property <length> pane-w: root.width - 268px
+                        - (root.queue-shown ? 330px + Theme.gutter : 0px)
+                        - 3 * Theme.gutter;
+                    property <length> pane-h: root.height - transport.height - 3 * Theme.gutter;
+                    property <bool> split-stage: self.pane-w >= 460px;
 
                     // The sleeve itself, frosted: blown up far past its own
                     // resolution so nothing in it is legible, which is the
@@ -4730,131 +4903,97 @@ export component AppWindow inherits Window {
                         image-fit: ImageFit.cover;
                         width: 100%;
                         height: 100%;
-                        opacity: 0.55;
+                        opacity: Theme.dark ? 0.46 : 0.26;
                     }
 
-                    // Held down to where text over it stays readable. The
-                    // gradient does the work a blur alone cannot: an evenly
-                    // frosted sheet is still bright enough to fight the
-                    // controls drawn on it.
+                    // Held down to where text over it stays readable while
+                    // keeping Light Mode luminous and airy.
                     Rectangle {
                         background: @linear-gradient(180deg,
-                            Theme.backdrop-bottom.with-alpha(0.62) 0%,
-                            Theme.backdrop-bottom.with-alpha(0.88) 100%);
+                            Theme.now-scrim-top 0%,
+                            Theme.now-scrim-bottom 100%);
+                    }
+
+                    // Specular top rim matching the floating glass main pane.
+                    Rectangle {
+                        y: 0;
+                        height: 1px;
+                        background: Theme.rim;
+                        opacity: 0.65;
                     }
 
                     VerticalLayout {
-                        padding: Theme.pad;
+                        padding-left: Theme.room;
+                        padding-right: Theme.room;
+                        padding-top: Theme.pad + 2px;
+                        padding-bottom: Theme.room;
                         spacing: Theme.pad;
 
+                        // Minimal Studio Hi-Fi top bar: room telemetry left,
+                        // circular glass dismiss button right.
                         crown := HorizontalLayout {
+                            spacing: Theme.gap;
+
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+
+                                Text {
+                                    text: root.has-selection && root.current.name != ""
+                                        ? "NOW PLAYING  \u{00B7}  " + root.current.name.to-uppercase()
+                                        : "NOW PLAYING";
+                                    font-size: Theme.micro-size;
+                                    font-weight: 700;
+                                    letter-spacing: 1.4px;
+                                    color: Theme.faint;
+                                    overflow: elide;
+                                }
+                            }
+
                             IconButton {
                                 glyph: Icons.close;
                                 label: "Close Now Playing";
+                                framed: true;
                                 size: 30px;
-                                glyph-size: 16px;
+                                glyph-size: 14px;
                                 clicked => { root.toggle-now-playing(); }
                             }
-
-                            Text {
-                                text: "Now Playing";
-                                font-size: Theme.heading-size;
-                                font-weight: 600;
-                                color: Theme.text;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-
-                            Rectangle { width: 30px; }
                         }
 
-                        HorizontalLayout {
+                        // Split-stage Studio Hi-Fi showcase: framed sleeve on
+                        // the left, editorial metadata, silkscreen signal-path
+                        // pill, track actions, and Up Next preview on the right.
+                        if np-stage.split-stage: HorizontalLayout {
                             alignment: center;
                             vertical-stretch: 1;
+                            padding-left: np-stage.pane-w >= 680px ? 20px : 4px;
+                            padding-right: np-stage.pane-w >= 680px ? 20px : 4px;
+                            spacing: np-stage.pane-w >= 680px ? 40px : 24px;
 
                             VerticalLayout {
                                 alignment: center;
 
-                                // Both the sleeve and the light it throws are
-                                // sized from this, so the arithmetic is done
-                                // once rather than twice with a chance to
-                                // disagree.
-                                //
-                                // From the window's own numbers rather than
-                                // from the room left over: asking the layout
-                                // how much space there is, while being the
-                                // thing that decides it, is a loop. The
-                                // sidebar is 268 and the queue column is 330
-                                // or nothing, both literals a few hundred
-                                // lines up, so what is left for this pane is
-                                // arithmetic. The `- 700px` that used to stand
-                                // here was that arithmetic done once by hand
-                                // and then left to rot: it took no notice of
-                                // the queue being hidden, so the sleeve stayed
-                                // 400px in a pane that had grown to 1172.
-                                //
-                                // Vertically: the pane less the title row and
-                                // the block of text beneath. Whichever is
-                                // smaller wins, which is what stops a short
-                                // wide window pushing the sleeve off the
-                                // bottom.
-                                //
-                                // Measured rather than counted. The `- 278px`
-                                // that stood here was the two lines of title
-                                // and artist and nothing else, so the three
-                                // things that come and go underneath them —
-                                // the quality badge, the stream-format line
-                                // and the row of track actions — were each
-                                // drawn in space the sleeve had already been
-                                // given. On a tall enough window the padding
-                                // absorbed it; in a short one the buttons went
-                                // off the bottom edge of a pane that clips.
-                                //
-                                // Asking the two siblings how tall they are is
-                                // not the loop the note above warns about:
-                                // neither of them is sized from the sleeve.
-                                // Their heights come from a fixed-size
-                                // button, elided single lines, a badge and a
-                                // row of pills, none of which reads this
-                                // pane's width or this property.
-                                property <length> stage: Math.max(160px, Math.min(
-                                    root.height
-                                        // The strip along the bottom of the
-                                        // window, which is not this pane's to
-                                        // spend. `root.height` is the whole
-                                        // window; the pane is what is left of
-                                        // it under the transport.
-                                        - transport.height
-                                        - crown.preferred-height
-                                        - below.preferred-height
-                                        // The padding round the three rows and
-                                        // the two gaps between them.
-                                        - 4 * Theme.pad,
-                                    root.width - 268px
-                                        - (root.queue-shown ? 330px : 0px)
-                                        - 96px));
+                                property <length> stage: Math.clamp(
+                                    Math.min(
+                                        np-stage.pane-h - 108px,
+                                        (np-stage.pane-w - 92px) * 0.45),
+                                    160px,
+                                    360px);
 
                                 Rectangle {
                                     width: parent.stage;
                                     height: self.width;
 
-                                    // The record lighting the room it is in.
-                                    // The window-wide wash further up is
-                                    // centered on the window, so the brightest
-                                    // part of a sleeve's color lands over a
-                                    // column of text and is spent by the time
-                                    // it reaches the sleeve that produced it.
-                                    // A color taken from a picture should
-                                    // come from where the picture is.
+                                    // Radial aura anchored directly behind the
+                                    // sleeve so the record lights its own stage.
                                     Rectangle {
                                         width: parent.width * 1.9;
                                         height: self.width;
                                         x: (parent.width - self.width) / 2;
                                         y: (parent.height - self.height) / 2;
                                         background: @radial-gradient(circle,
-                                            root.cover-tint.with-alpha(0.30) 0%,
-                                            root.cover-tint.with-alpha(0.09) 40%,
+                                            root.cover-tint.with-alpha(Theme.dark ? 0.36 : 0.20) 0%,
+                                            root.cover-tint.with-alpha(Theme.dark ? 0.12 : 0.07) 42%,
                                             transparent 68%);
                                         opacity: root.has-tint ? 1.0 : 0.0;
                                         animate opacity { duration: Theme.ambient; easing: ease-out; }
@@ -4865,123 +5004,389 @@ export component AppWindow inherits Window {
                                         corner: Theme.radius-art-large;
                                         width: 100%;
                                         height: 100%;
+                                        drop-shadow-blur: 40px;
+                                        drop-shadow-offset-y: 18px;
+                                        drop-shadow-color: Theme.dark ? #0000009e : #0f172a2e;
+                                    }
+                                }
+                            }
 
-                                        // A record on a table has a shadow
-                                        // under it. Without one the sleeve is a
-                                        // colored square printed on the
-                                        // backdrop rather than an object in
-                                        // front of it — which is most of why
-                                        // this screen read flat while the
-                                        // frosting behind it was working
-                                        // perfectly.
-                                        drop-shadow-blur: 34px;
-                                        drop-shadow-offset-y: 16px;
-                                        drop-shadow-color: #000000a6;
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                max-width: 440px;
+                                min-width: 0px;
+                                spacing: 14px;
+
+                                VerticalLayout {
+                                    spacing: 4px;
+
+                                    Text {
+                                        text: root.current.title == ""
+                                            ? "Nothing playing"
+                                            : root.current.title;
+                                        font-size: np-stage.pane-w >= 680px ? 26px : 21px;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        overflow: elide;
+                                    }
+
+                                    if root.current.artist != "": Text {
+                                        text: root.current.artist;
+                                        font-size: Theme.title-size;
+                                        color: Theme.dim;
+                                        overflow: elide;
+                                    }
+
+                                    if root.current.album != "": Text {
+                                        text: root.current.album;
+                                        font-size: Theme.body-size;
+                                        color: Theme.faint;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                // Unified silkscreen signal-path pill: combines
+                                // the quality tier and decoded stream format in
+                                // one clickable technical badge.
+                                if root.quality != "" || root.stream-format != "": HorizontalLayout {
+                                    alignment: start;
+
+                                    Rectangle {
+                                        height: 30px;
+                                        width: Math.min(signal-row.preferred-width + 22px, Math.max(120px, np-stage.pane-w * 0.45));
+                                        border-radius: Theme.radius-small;
+                                        background: signal-touch.pressed
+                                            ? Theme.pressed
+                                            : (signal-touch.has-hover ? Theme.hover : Theme.glass-surface);
+                                        border-width: 1px;
+                                        border-color: Theme.border-strong;
+                                        animate background { duration: Theme.quick; easing: ease-out; }
+
+                                        signal-row := HorizontalLayout {
+                                            alignment: center;
+                                            spacing: 8px;
+                                            padding-left: 11px;
+                                            padding-right: 11px;
+
+                                            VerticalLayout {
+                                                alignment: center;
+
+                                                Rectangle {
+                                                    width: 6px;
+                                                    height: 6px;
+                                                    border-radius: 3px;
+                                                    background: Theme.accent;
+                                                }
+                                            }
+
+                                            if root.quality != "": Text {
+                                                accessible-role: none;
+                                                text: root.quality;
+                                                font-size: Theme.small-size;
+                                                font-weight: 700;
+                                                letter-spacing: 0.5px;
+                                                color: Theme.text;
+                                                vertical-alignment: center;
+                                            }
+
+                                            if root.quality != ""
+                                                && root.stream-format != ""
+                                                && root.stream-format != root.quality: Text {
+                                                accessible-role: none;
+                                                text: "|";
+                                                font-size: Theme.small-size;
+                                                color: Theme.faint;
+                                                opacity: 0.45;
+                                                vertical-alignment: center;
+                                            }
+
+                                            if root.stream-format != ""
+                                                && root.stream-format != root.quality: Text {
+                                                accessible-role: none;
+                                                text: root.stream-format;
+                                                font-size: Theme.small-size;
+                                                color: Theme.dim;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        signal-touch := TouchArea {
+                                            accessible-role: button;
+                                            accessible-label: "Technical details for this stream";
+                                            accessible-action-default => {
+                                                root.now-playing-info();
+                                            }
+                                            mouse-cursor: pointer;
+                                            clicked => { root.now-playing-info(); }
+                                        }
+                                    }
+                                }
+
+                                // Service track actions (Love, Ban, etc.).
+                                if root.track-actions.length > 0: HorizontalLayout {
+                                    alignment: start;
+                                    spacing: Theme.gap;
+
+                                    for action in root.track-actions: PillButton {
+                                        label: action.label;
+                                        primary: action.on;
+                                        clicked => { root.track-action(action.name); }
+                                    }
+                                }
+
+                                // Quiet Up Next preview drawn from the live play
+                                // queue when there is vertical room for it.
+                                if np-stage.pane-h >= 340px
+                                    && root.queue-cursor >= 0
+                                    && root.queue-cursor + 1 < root.queue.length: VerticalLayout {
+                                    padding-top: 6px;
+                                    spacing: 6px;
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: Theme.border;
+                                    }
+
+                                    SectionLabel {
+                                        text: "UP NEXT";
+                                        letter-spacing: 1.2px;
+                                    }
+
+                                    Rectangle {
+                                        height: 28px;
+                                        border-radius: Theme.radius-small;
+                                        background: next-one.has-hover ? Theme.hover : transparent;
+                                        animate background { duration: Theme.quick; easing: ease-out; }
+
+                                        HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 6px;
+                                            spacing: Theme.gap;
+
+                                            Text {
+                                                text: root.queue[root.queue-cursor + 1].title;
+                                                font-size: Theme.body-size;
+                                                color: Theme.dim;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                overflow: elide;
+                                            }
+
+                                            Text {
+                                                text: root.queue[root.queue-cursor + 1].duration;
+                                                font-size: Theme.small-size;
+                                                color: Theme.faint;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        next-one := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.play-track(
+                                                    root.current.id,
+                                                    root.queue[root.queue-cursor + 1].id);
+                                            }
+                                        }
+                                    }
+
+                                    if root.queue-cursor + 2 < root.queue.length: Rectangle {
+                                        height: 28px;
+                                        border-radius: Theme.radius-small;
+                                        background: next-two.has-hover ? Theme.hover : transparent;
+                                        animate background { duration: Theme.quick; easing: ease-out; }
+
+                                        HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 6px;
+                                            spacing: Theme.gap;
+
+                                            Text {
+                                                text: root.queue[root.queue-cursor + 2].title;
+                                                font-size: Theme.body-size;
+                                                color: Theme.faint;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                overflow: elide;
+                                            }
+
+                                            Text {
+                                                text: root.queue[root.queue-cursor + 2].duration;
+                                                font-size: Theme.small-size;
+                                                color: Theme.faint;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        next-two := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.play-track(
+                                                    root.current.id,
+                                                    root.queue[root.queue-cursor + 2].id);
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
 
-                        below := VerticalLayout {
-                            spacing: Theme.tight;
-                            padding-bottom: Theme.room;
+                        // Compact vertical fallback when the middle pane is
+                        // narrower than 460px (e.g. a 1000px window with the
+                        // queue column open).
+                        if !np-stage.split-stage: VerticalLayout {
+                            vertical-stretch: 1;
+                            alignment: center;
+                            spacing: Theme.pad;
 
-                            Text {
-                                text: root.current.title == ""
-                                    ? "Nothing playing"
-                                    : root.current.title;
-                                font-size: Theme.display-size;
-                                font-weight: 600;
-                                color: Theme.text;
-                                horizontal-alignment: center;
-                                overflow: elide;
-                            }
-
-                            Text {
-                                text: root.current.album == ""
-                                    ? root.current.artist
-                                    : root.current.artist + " • " + root.current.album;
-                                font-size: Theme.title-size;
-                                color: Theme.dim;
-                                horizontal-alignment: center;
-                                overflow: elide;
-                            }
-
-                            if root.quality != "": HorizontalLayout {
+                            HorizontalLayout {
                                 alignment: center;
-                                padding-top: Theme.tight;
+
+                                property <length> compact-stage: Math.clamp(
+                                    Math.min(
+                                        np-stage.pane-h - 240px,
+                                        np-stage.pane-w - 48px),
+                                    130px,
+                                    240px);
 
                                 Rectangle {
-                                    height: 18px;
-                                    width: grade.preferred-width + 14px;
-                                    border-radius: 4px;
-                                    background: Theme.raised;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
+                                    width: parent.compact-stage;
+                                    height: self.width;
 
-                                    grade := Text {
-                                        text: root.quality;
-                                        font-size: Theme.micro-size;
-                                        font-weight: 700;
-                                        letter-spacing: 0.5px;
-                                        color: Theme.faint;
-                                        vertical-alignment: center;
-                                        horizontal-alignment: center;
+                                    Rectangle {
+                                        width: parent.width * 1.9;
+                                        height: self.width;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        background: @radial-gradient(circle,
+                                            root.cover-tint.with-alpha(Theme.dark ? 0.34 : 0.18) 0%,
+                                            transparent 68%);
+                                        opacity: root.has-tint ? 1.0 : 0.0;
+                                        animate opacity { duration: Theme.ambient; easing: ease-out; }
                                     }
 
-                                    TouchArea {
-                                        // The transport carries the same badge
-                                        // and the same press; this is its copy
-                                        // on the Now Playing sleeve.
-                                        accessible-role: button;
-                                        accessible-label: "Technical details for this stream";
-                                        accessible-action-default => {
-                                            root.now-playing-info();
-                                        }
-                                        mouse-cursor: pointer;
-                                        clicked => { root.now-playing-info(); }
+                                    Artwork {
+                                        source: root.cover;
+                                        corner: Theme.radius-art-large;
+                                        width: 100%;
+                                        height: 100%;
+                                        drop-shadow-blur: 32px;
+                                        drop-shadow-offset-y: 14px;
+                                        drop-shadow-color: Theme.dark ? #0000009e : #0f172a2e;
                                     }
                                 }
                             }
 
-                            // Under the badge rather than beside it: the badge
-                            // is a token to be read across a room, and this is
-                            // a sentence to be read up close. Only where the
-                            // player has said something the badge does not
-                            // already carry on its own.
-                            if root.stream-format != "" && root.stream-format != root.quality:
-                                HorizontalLayout {
+                            VerticalLayout {
+                                spacing: Theme.tight;
+
+                                Text {
+                                    text: root.current.title == ""
+                                        ? "Nothing playing"
+                                        : root.current.title;
+                                    font-size: Theme.display-size;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: root.current.album == ""
+                                        ? root.current.artist
+                                        : root.current.artist + " \u{00B7} " + root.current.album;
+                                    font-size: Theme.body-size;
+                                    color: Theme.dim;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                if root.quality != "" || root.stream-format != "": HorizontalLayout {
                                     alignment: center;
                                     padding-top: Theme.tight;
 
-                                    Text {
-                                        text: root.stream-format;
-                                        font-size: Theme.small-size;
-                                        color: Theme.faint;
-                                        horizontal-alignment: center;
-                                        overflow: elide;
+                                    Rectangle {
+                                        height: 28px;
+                                        width: Math.min(compact-signal.preferred-width + 20px, Math.max(120px, np-stage.pane-w - 40px));
+                                        border-radius: Theme.radius-small;
+                                        background: Theme.glass-surface;
+                                        border-width: 1px;
+                                        border-color: Theme.border-strong;
+
+                                        compact-signal := HorizontalLayout {
+                                            alignment: center;
+                                            spacing: 7px;
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+
+                                            VerticalLayout {
+                                                alignment: center;
+
+                                                Rectangle {
+                                                    width: 6px;
+                                                    height: 6px;
+                                                    border-radius: 3px;
+                                                    background: Theme.accent;
+                                                }
+                                            }
+
+                                            if root.quality != "": Text {
+                                                accessible-role: none;
+                                                text: root.quality;
+                                                font-size: Theme.micro-size;
+                                                font-weight: 700;
+                                                color: Theme.text;
+                                                vertical-alignment: center;
+                                            }
+
+                                            if root.quality != ""
+                                                && root.stream-format != ""
+                                                && root.stream-format != root.quality: Text {
+                                                accessible-role: none;
+                                                text: "|";
+                                                font-size: Theme.micro-size;
+                                                color: Theme.faint;
+                                                opacity: 0.45;
+                                                vertical-alignment: center;
+                                            }
+
+                                            if root.stream-format != ""
+                                                && root.stream-format != root.quality: Text {
+                                                accessible-role: none;
+                                                text: root.stream-format;
+                                                font-size: Theme.micro-size;
+                                                color: Theme.dim;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        TouchArea {
+                                            accessible-role: button;
+                                            accessible-label: "Technical details for this stream";
+                                            accessible-action-default => {
+                                                root.now-playing-info();
+                                            }
+                                            mouse-cursor: pointer;
+                                            clicked => { root.now-playing-info(); }
+                                        }
                                     }
                                 }
 
-                            // What the service offers for this track: a rating
-                            // it will learn from, a way to buy it. Only ever
-                            // what the player listed with a URL, so a source
-                            // that offers nothing shows nothing rather than a
-                            // row of dead buttons.
-                            if root.track-actions.length > 0: HorizontalLayout {
-                                alignment: center;
-                                spacing: Theme.tight;
-                                padding-top: Theme.gap;
+                                if root.track-actions.length > 0: HorizontalLayout {
+                                    alignment: center;
+                                    spacing: Theme.tight;
+                                    padding-top: Theme.gap;
 
-                                for action in root.track-actions: PillButton {
-                                    label: action.label;
-                                    // Filled while it is set, which is what
-                                    // `state` on a toggle means — the player
-                                    // says whether this track is already loved,
-                                    // and the button has to show it rather than
-                                    // look like a fresh one every time.
-                                    primary: action.on;
-                                    clicked => { root.track-action(action.name); }
+                                    for action in root.track-actions: PillButton {
+                                        label: action.label;
+                                        primary: action.on;
+                                        clicked => { root.track-action(action.name); }
+                                    }
                                 }
                             }
                         }
@@ -5019,7 +5424,15 @@ export component AppWindow inherits Window {
 
                     if customise-fade.visible: Rectangle {
                     background: Theme.bg;
+                    border-radius: Theme.radius-panel;
                     clip: true;
+
+                    Rectangle {
+                        y: 0;
+                        height: 1px;
+                        background: Theme.rim;
+                        opacity: 0.6;
+                    }
 
                     VerticalLayout {
                         padding: Theme.pad;
@@ -5152,8 +5565,8 @@ export component AppWindow inherits Window {
             // this work: the contents keep their own width while the column
             // narrows past them, instead of reflowing on every frame.
             queue-col := Rectangle {
-                width: root.queue-shown ? 330px : 0px;
-                background: Theme.glass;
+                width: root.queue-shown ? 330px + Theme.gutter : 0px;
+                background: transparent;
                 clip: true;
 
                 animate width {
@@ -5172,8 +5585,14 @@ export component AppWindow inherits Window {
                 // is a fifth of a second of empty column against a queue that
                 // does not draw.
                 if root.queue-shown: Rectangle {
-
-                Rectangle { x: 0; width: 1px; background: Theme.border; }
+                x: Theme.gutter;
+                width: 330px;
+                height: 100%;
+                border-radius: Theme.radius-panel;
+                background: Theme.glass;
+                border-width: 1px;
+                border-color: Theme.border;
+                clip: true;
 
                 // The same frosted copy the expanded view uses, faded further:
                 // this column has a list of track names over it.
@@ -5184,7 +5603,7 @@ export component AppWindow inherits Window {
                     image-fit: ImageFit.cover;
                     width: 100%;
                     height: 100%;
-                    opacity: 0.38;
+                    opacity: Theme.dark ? 0.36 : 0.22;
                 }
 
                 Rectangle {
@@ -5192,18 +5611,16 @@ export component AppWindow inherits Window {
                     // as a picture — a legible sleeve behind a track list is
                     // just noise competing with the words on top of it.
                     background: @linear-gradient(180deg,
-                        // Committing to the frosting rather than paying for it
-                        // and hiding it. At 0.22 under a 0.78 scrim about one
-                        // percent of the record survived to the top of this
-                        // column and under a tenth of one percent to the
-                        // bottom — a full-column image redrawn on every track
-                        // change to deliver nothing anyone could see. The
-                        // color now reaches the top, where the list is
-                        // sparse, and the scrim still closes over the bottom,
-                        // where the rows are dense and have to stay legible.
-                        Theme.backdrop-bottom.with-alpha(0.62) 0%,
-                        Theme.backdrop-bottom.with-alpha(0.80) 55%,
-                        Theme.backdrop-bottom.with-alpha(0.90) 100%);
+                        Theme.queue-scrim-top 0%,
+                        Theme.queue-scrim-mid 55%,
+                        Theme.queue-scrim-bottom 100%);
+                }
+
+                Rectangle {
+                    y: 0;
+                    height: 1px;
+                    background: Theme.rim;
+                    opacity: 0.6;
                 }
 
                 pane := VerticalLayout {
@@ -5626,18 +6043,22 @@ export component AppWindow inherits Window {
             }
             }
 
-        // Transport, across the whole width, the way the official controller
-        // has it: what is playing on the left, the controls in the middle, and
-        // which player you are driving on the right.
+        // Floating glass transport dock with embedded progress rail.
         transport := Rectangle {
-            height: 88px;
+            height: 82px;
+            border-radius: Theme.radius-panel;
             background: Theme.glass-raised;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: Theme.dark ? #00000066 : #0f172a1c;
             clip: true;
 
             Rectangle {
                 background: @linear-gradient(90deg,
-                    root.cover-tint.with-alpha(0.14) 0%,
-                    transparent 60%);
+                    root.cover-tint.with-alpha(Theme.dark ? 0.16 : 0.10) 0%,
+                    transparent 58%);
                 opacity: root.has-tint ? 1.0 : 0.0;
                 animate opacity { duration: Theme.ambient; easing: ease-out; }
             }
@@ -5646,35 +6067,40 @@ export component AppWindow inherits Window {
                 y: 0;
                 height: 1px;
                 background: Theme.rim;
-                opacity: 0.5;
+                opacity: 0.7;
             }
 
             VerticalLayout {
-                // The progress line runs the full width along the top edge,
-                // where it reads as the state of the whole window rather than
-                // as one more control in a row of them.
-                Scrubber {
-                    label: "Position in the track";
-                    enabled: root.current.reachable && root.seekable && root.duration > 0;
-                    value: root.position / Math.max(root.duration, 1);
-                    // A second, which is exactly the interval the position
-                    // arrives on — and only while anyone is here to see it.
-                    // See `window-active`: the bar still moves in a window
-                    // that is behind something else, it just steps there
-                    // instead of sliding, and the window goes back to drawing
-                    // in bursts rather than continuously.
-                    glide: root.window-active ? 1s : 0ms;
-                    height: 12px;
-                    seek(fraction) => {
-                        root.seek(root.current.id, Math.round(fraction * root.duration));
+                // Inset rounded progress rail tucked cleanly inside the
+                // floating dock so its ends clear the rounded panel corners.
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 3px;
+
+                    Scrubber {
+                        label: "Position in the track";
+                        enabled: root.current.reachable && root.seekable && root.duration > 0;
+                        value: root.position / Math.max(root.duration, 1);
+                        // A second, which is exactly the interval the position
+                        // arrives on — and only while anyone is here to see it.
+                        // See `window-active`: the bar still moves in a window
+                        // that is behind something else, it just steps there
+                        // instead of sliding, and the window goes back to drawing
+                        // in bursts rather than continuously.
+                        glide: root.window-active ? 1s : 0ms;
+                        height: 11px;
+                        seek(fraction) => {
+                            root.seek(root.current.id, Math.round(fraction * root.duration));
+                        }
                     }
                 }
 
                 HorizontalLayout {
-                    padding-left: Theme.pad;
-                    padding-right: Theme.pad;
-                    padding-top: Theme.tight;
-                    padding-bottom: Theme.gap;
+                    padding-left: Theme.pad + 2px;
+                    padding-right: Theme.pad + 2px;
+                    padding-top: 1px;
+                    padding-bottom: 6px;
                     spacing: Theme.pad;
 
                     // What is playing.
@@ -5686,14 +6112,17 @@ export component AppWindow inherits Window {
                             alignment: center;
 
                             Rectangle {
-                                width: 52px;
-                                height: 52px;
+                                width: 48px;
+                                height: 48px;
 
                                 Artwork {
                                     source: root.cover;
                                     corner: Theme.radius-art;
-                                    width: 52px;
-                                    height: 52px;
+                                    width: 48px;
+                                    height: 48px;
+                                    drop-shadow-blur: 10px;
+                                    drop-shadow-offset-y: 3px;
+                                    drop-shadow-color: Theme.dark ? #00000059 : #0f172a1c;
                                 }
 
                                 // The record, large. Where the official
@@ -5749,7 +6178,7 @@ export component AppWindow inherits Window {
                                         height: 16px;
                                         width: format.preferred-width + 11px;
                                         border-radius: 4px;
-                                        background: Theme.raised;
+                                        background: Theme.glass-surface;
                                         border-width: 1px;
                                         border-color: Theme.border;
 
@@ -5758,7 +6187,7 @@ export component AppWindow inherits Window {
                                             font-size: Theme.micro-size;
                                             font-weight: 700;
                                             letter-spacing: 0.4px;
-                                            color: Theme.faint;
+                                            color: Theme.accent;
                                             vertical-alignment: center;
                                             horizontal-alignment: center;
                                         }
@@ -5817,8 +6246,8 @@ export component AppWindow inherits Window {
                                 glyph: root.current.playing ? Icons.pause : Icons.play;
                                 label: root.current.playing ? "Pause" : "Play";
                                 primary: true;
-                                size: 44px;
-                                glyph-size: 19px;
+                                size: 40px;
+                                glyph-size: 18px;
                                 enabled: root.has-selection && root.current.reachable;
                                 clicked => { root.toggle(root.current.id); }
                             }
@@ -5857,7 +6286,7 @@ export component AppWindow inherits Window {
                             // 4px, not 8: sixteen pixels of air was holding
                             // apart two halves of one reading.
                             spacing: Theme.tight;
-                            padding-top: 2px;
+                            padding-top: 1px;
 
                             Text {
                                 text: root.duration > 0 ? root.position-text : "";
@@ -5945,9 +6374,9 @@ export component AppWindow inherits Window {
                                 border-radius: self.height / 2;
                                 background: pick.pressed
                                     ? Theme.pressed
-                                    : (pick.has-hover ? Theme.glass-raised : Theme.raised);
+                                    : (pick.has-hover ? Theme.hover : Theme.glass-surface);
                                 border-width: 1px;
-                                border-color: Theme.border;
+                                border-color: Theme.border-strong;
                                 animate background { duration: Theme.quick; easing: ease-out; }
 
                                 HorizontalLayout {
@@ -5963,13 +6392,14 @@ export component AppWindow inherits Window {
                                             glyph: root.current.in-group ? Icons.grouped : Icons.player;
                                             width: 14px;
                                             height: 14px;
-                                            tint: Theme.dim;
+                                            tint: root.has-selection ? Theme.accent : Theme.dim;
                                         }
                                     }
 
                                     name := Text {
                                         text: root.has-selection ? root.current.name : "No player";
                                         font-size: Theme.small-size;
+                                        font-weight: 500;
                                         color: Theme.text;
                                         vertical-alignment: center;
                                         // What lets the pill above be capped:
@@ -6025,11 +6455,21 @@ export component AppWindow inherits Window {
                                     close-policy: PopupClosePolicy.close-on-click-outside;
 
                                     Rectangle {
-                                        background: Theme.surface;
-                                        border-radius: Theme.radius;
+                                        background: Theme.popover;
+                                        border-radius: Theme.radius-panel;
                                         border-width: 1px;
                                         border-color: Theme.border-strong;
+                                        drop-shadow-blur: 32px;
+                                        drop-shadow-offset-y: 12px;
+                                        drop-shadow-color: Theme.dark ? #00000080 : #0f172a28;
                                         clip: true;
+
+                                        Rectangle {
+                                            y: 0;
+                                            height: 1px;
+                                            background: Theme.rim;
+                                            opacity: 0.7;
+                                        }
 
                                         VerticalLayout {
                                             padding: Theme.gap;
@@ -6200,6 +6640,7 @@ export component AppWindow inherits Window {
                 }
             }
         }
+        }
     }
 
     // The context menu for a queue row.
@@ -6260,13 +6701,20 @@ export component AppWindow inherits Window {
             }
             width: 320px;
             height: header.preferred-height + rows.preferred-height + 2 * Theme.gap;
-            border-radius: Theme.radius;
-            background: Theme.surface;
+            border-radius: Theme.radius-panel;
+            background: Theme.popover;
             border-width: 1px;
             border-color: Theme.border-strong;
             drop-shadow-blur: 28px;
-            drop-shadow-color: #0000008c;
+            drop-shadow-color: Theme.dark ? #0000008c : #0f172a28;
             clip: true;
+
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Theme.rim;
+                opacity: 0.65;
+            }
 
             VerticalLayout {
                 padding: Theme.gap;

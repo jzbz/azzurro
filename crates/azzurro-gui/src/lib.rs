@@ -20305,13 +20305,14 @@ mod tests {
         ])));
 
         // With the room, the cover is the 160px square it always was, so the
-        // column of words starts where it always did: past the sidebar, the
-        // pane's padding, the cover and the room beside it.
+        // column of words starts past the outer gutter, the sidebar, the
+        // inner gutter, the pane's padding, the cover and the room beside it.
         let theme = Theme::get(ui);
+        let gutter = theme.get_gutter();
         ui.window().set_size(roomy);
         settle(0);
         let play = labelled(|l| l == "Play all").expect("the album's Play all button");
-        let column = 268.0 + theme.get_pad() + 160.0 + theme.get_room();
+        let column = gutter + 268.0 + gutter + theme.get_pad() + 160.0 + theme.get_room();
         assert_eq!(
             play.absolute_position().x,
             column,
@@ -20325,7 +20326,7 @@ mod tests {
         settle(0);
         let shuffle = labelled(|l| l == "Shuffle").expect("the album's Shuffle button");
         let right = shuffle.absolute_position().x + shuffle.size().width;
-        let pane = small.width - 330.0 - theme.get_pad();
+        let pane = small.width - gutter - 330.0 - gutter - theme.get_pad();
         assert!(
             right <= pane,
             "Shuffle ends inside the browse pane's padding, which stops at {pane}, short of \

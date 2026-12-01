@@ -17,26 +17,39 @@ export global Theme {
     // Surfaces, back to front. Four levels rather than two: the difference
     // between a panel and a row inside it has to be visible without a border
     // on every row, or a list of forty becomes a grid.
-    out property <brush> bg: dark ? #0b0d10 : #f4f6f8;
-    out property <brush> surface: dark ? #14171c : #ffffff;
-    out property <brush> raised: dark ? #1b1f26 : #f1f4f7;
-    out property <brush> sunken: dark ? #0e1116 : #e8ecf1;
+    out property <brush> bg: dark ? #080d13 : #e6edf4;
+    out property <brush> surface: dark ? #121a24 : #ffffff;
+    out property <brush> raised: dark ? #1a2431 : #f1f5f9;
+    out property <brush> sunken: dark ? #0c121a : #dde6ef;
 
     // Interaction, as overlays rather than fixed colors, so they compose over
     // whichever surface they land on.
-    out property <brush> hover: dark ? #ffffff0d : #0000000a;
-    out property <brush> pressed: dark ? #ffffff17 : #00000014;
-    out property <brush> selected: dark ? #38bdf81f : #0284c714;
+    out property <brush> hover: dark ? #ffffff0e : #1224360c;
+    out property <brush> pressed: dark ? #ffffff1a : #12243616;
+    out property <brush> selected: dark ? #38bdf826 : #0673ad1a;
 
-    // Glass. The panels are translucent rather than filled, so the backdrop
-    // below — and the wash taken from the cover — comes through them. There is
-    // no blur to be had in Slint, so the effect is carried by translucency, a
-    // lit rim along the top edge, and a backdrop worth seeing through to.
-    out property <brush> glass: dark ? #ffffff0a : #ffffffd9;
-    out property <brush> glass-raised: dark ? #ffffff14 : #ffffffef;
-    out property <brush> rim: dark ? #ffffff33 : #ffffff;
-    out property <brush> backdrop-top: dark ? #16202e : #eef2f7;
-    out property <brush> backdrop-bottom: dark ? #06080b : #dfe5ec;
+    // Glass. Floating rounded panels sit over a full-bleed atmospheric
+    // backdrop, separated by `gutter`. There is no blur to be had in Slint,
+    // so the depth is carried by layered translucency, a lit specular rim
+    // along the top edge, and a radial cover-art aura shining through.
+    out property <brush> glass: dark ? #ffffff0c : #ffffffb8;
+    out property <brush> glass-canvas: dark ? #ffffff08 : #ffffff9e;
+    out property <brush> glass-surface: dark ? #ffffff10 : #ffffffd9;
+    out property <brush> glass-raised: dark ? #121b24dc : #ffffffe0;
+    out property <brush> popover: dark ? #121a23f2 : #fffffff5;
+    out property <brush> rim: dark ? #ffffff38 : #ffffff;
+    out property <brush> art-rim: dark ? #ffffff24 : #1224361a;
+    out property <brush> backdrop-top: dark ? #111c28 : #edf3f8;
+    out property <brush> backdrop-bottom: dark ? #070a0f : #dfe8f0;
+    // Soft right-edge fade for horizontal shelves that run past the pane.
+    out property <brush> shelf-fade: dark ? #0d1620e8 : #f0f5fae8;
+    // Veils over the frosted cover in Now Playing and the queue. Light mode
+    // stays luminous instead of washing into a flat slate gray.
+    out property <brush> now-scrim-top: dark ? #0910188c : #f3f7faa6;
+    out property <brush> now-scrim-bottom: dark ? #06090ed4 : #e8eff6cf;
+    out property <brush> queue-scrim-top: dark ? #090f1694 : #f3f7fab8;
+    out property <brush> queue-scrim-mid: dark ? #070c12bd : #edf3f8d6;
+    out property <brush> queue-scrim-bottom: dark ? #06090ede : #e7eef5ec;
 
     // The empty half of a progress or volume bar.
     //
@@ -45,7 +58,7 @@ export global Theme {
     // ambient indicator in a music player, drawn with no visible track behind
     // it at all. This is the same idea one step brighter, so the bar reads as
     // a length even when it is nearly empty.
-    out property <brush> track: dark ? #2b313a : #d2d9e2;
+    out property <brush> track: dark ? #ffffff26 : #12243624;
 
     // What a modal lays over the window behind it.
     //
@@ -55,32 +68,36 @@ export global Theme {
     // rather than on a hole cut in it.
     out property <brush> scrim: dark ? #00000080 : #1d2a3a4d;
 
-    out property <brush> border: dark ? #ffffff14 : #e3e7ed;
-    out property <brush> border-strong: dark ? #2f3640 : #ccd3dc;
+    out property <brush> border: dark ? #ffffff17 : #12243617;
+    out property <brush> border-strong: dark ? #ffffff29 : #12243629;
 
     // Ink. Three weights: what you read, what you glance at, and what is only
     // there to be found when looked for.
-    out property <brush> text: dark ? #eef1f5 : #12161c;
-    out property <brush> dim: dark ? #9aa4b2 : #5b6572;
+    out property <brush> text: dark ? #f0f5fa : #101822;
+    out property <brush> dim: dark ? #9eb0c2 : #526375;
     // The third weight of ink. Lifted from #5d6673: it was carrying real
     // content on about thirty call sites — durations, quality badges, the
     // transport clock — and failing AA against the surfaces it sits on. Still
     // clearly the quietest of the three, which is the job.
-    out property <brush> faint: dark ? #828d9c : #6e7785;
+    out property <brush> faint: dark ? #8092a5 : #6a7a8c;
 
-    // Azzurro, which is the whole reason for the name.
     // Azzurro, which is the whole reason for the name. The light value is a
     // step darker than the obvious one because #0284c7 on white is 3.9:1 —
     // under AA for the small text that carries it.
     out property <brush> accent: dark ? #38bdf8 : #0673ad;
     out property <brush> accent-hover: dark ? #7dd3fc : #0369a1;
     out property <brush> accent-ink: dark ? #04212e : #ffffff;
-    out property <brush> accent-soft: dark ? #38bdf826 : #0284c714;
+    out property <brush> accent-soft: dark ? #38bdf82e : #0673ad1f;
+    out property <brush> play-grad: dark
+        ? @linear-gradient(180deg, #57ccfa 0%, #24a8e8 100%)
+        : @linear-gradient(180deg, #1888c4 0%, #056599 100%);
+    out property <color> play-glow: dark ? #38bdf859 : #0673ad40;
 
     // Spacing, on a 4px grid. Named for what they separate rather than by
     // size, so a change of mind is one edit here.
     out property <length> tight: 4px;
     out property <length> gap: 8px;
+    out property <length> gutter: 8px;
     out property <length> pad: 12px;
     out property <length> room: 18px;
 
@@ -111,6 +128,7 @@ export global Theme {
     out property <duration> settle: 220ms;
     out property <duration> ambient: 600ms;
 
+    out property <length> radius-panel: 14px;
     out property <length> radius: 12px;
     out property <length> radius-small: 8px;
 
@@ -118,7 +136,7 @@ export global Theme {
     // grows. A sleeve is a square with its corners barely broken; the covers
     // in here were between 3% and 18% of their own width before this, which
     // reads as nobody having decided.
-    out property <length> radius-art: 6px;
+    out property <length> radius-art: 8px;
     out property <length> radius-art-large: 16px;
 
     // Type. The display size is for the one line that matters — what is
