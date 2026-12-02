@@ -125,6 +125,19 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.4.0" date="2026-12-01">
+      <description>
+        <p>A refreshed Floating Glass interface, a split-stage Studio Hi-Fi Now Playing screen, working browser sign-in for OAuth music services, and broad security and reliability hardening.</p>
+        <ul>
+          <li>Redesigned the desktop interface around Floating Glass panels with subtle rim highlights, ambient album-art tinting, a right-edge shelf fade, streamlined volume controls, and a Studio Hi-Fi Now Playing stage with a live Up Next preview.</li>
+          <li>Music services that sign in through OAuth (including TIDAL, YouTube Music, TuneIn, Airable, KKBOX, and Neil Young Archives) now open their authorization page in the desktop browser instead of failing on redirects. Service forms also show full radio option labels and surface error messages from the player on failed sign-ins.</li>
+          <li>iHeartRadio now uses its own distinct sidebar icon instead of sharing Radio's.</li>
+          <li>Updated to Slint 1.19.1 and the latest crate dependencies.</li>
+          <li>Hardened discovery, artwork, and protocol handling: LSDP announcements must match the UDP peer address, cover-art fetches reject non-global IP ranges and off-origin player redirects, MPRIS only exports locally cached artwork, firmware upgrades through a group leader require reciprocal confirmation, pagination is cycle-checked and bounded, and bluosctl sanitizes terminal output.</li>
+          <li>Improved reliability and responsiveness: grouping and preset edits serialize cleanly per player, moving players migrate UI state without leaks, browser launches no longer stall the command loop, and large lists and settings pages render faster.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-11-12">
       <description>
         <p>Large folders open quickly, tracks added to the queue show up at once, and covers stay on screen far longer.</p>
