@@ -85,5 +85,5 @@ modules:
         # builds, so what CI ships is the tagged tree regardless; what is
         # written here is what a Flathub submission would use, and it is
         # corrected to the tag's own commit immediately after tagging.
-        commit: 96c15fcfa31d2c3da25d2905dbb1f1f6bb46a4a5
+        commit: 551f9a14363058b2e04a208f72d6e7cb485fefeb
       - cargo-sources.json
