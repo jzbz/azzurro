@@ -11,19 +11,19 @@
 # the installed copy. Commands only helps search here: the installer registers
 # an App Paths entry for azzurro.exe, not a winget alias.
 PackageIdentifier: Azzurro.Azzurro
-PackageVersion: 0.4.0
+PackageVersion: 0.4.1
 InstallerType: inno
 Scope: user
 UpgradeBehavior: install
 Commands:
 - azzurro
 ProductCode: jzbz.Azzurro_is1
-ReleaseDate: 2026-12-01
+ReleaseDate: 2026-12-07
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/jzbz/azzurro/releases/download/v0.4.0/azzurro-v0.4.0-x86_64-setup.exe
+  InstallerUrl: https://github.com/jzbz/azzurro/releases/download/v0.4.1/azzurro-v0.4.1-x86_64-setup.exe
   # Taken from the release's PGP-signed SHA256SUMS rather than computed here,
   # so the hash winget pins is the one covered by that signature.
-  InstallerSha256: 48DE38BAF34A778874C5424D5669348160A815CA3E3194E4E3D717CB9D579629
+  InstallerSha256: 1F4393D2410BB1F2A62BCCBA1E4BD2E34BC639CA197EC6C749CE74D105670A7C
 ManifestType: installer
 ManifestVersion: 1.12.0
