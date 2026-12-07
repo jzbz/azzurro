@@ -125,6 +125,16 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.4.1" date="2026-12-07">
+      <description>
+        <p>Updates crate dependencies and adds Linux release tarballs and a Nix flake.</p>
+        <ul>
+          <li>Updated Rust dependencies, including rustls 0.23.48, zbus 6.6.0, and serde_json 1.0.157.</li>
+          <li>Added x86_64 and aarch64 Linux release tarballs alongside the Flatpak bundles for extra-data Flatpak repositories.</li>
+          <li>Added a Nix flake for reproducible Linux builds.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-01">
       <description>
         <p>A refreshed Floating Glass interface, a split-stage Studio Hi-Fi Now Playing screen, working browser sign-in for OAuth music services, and broad security and reliability hardening.</p>
