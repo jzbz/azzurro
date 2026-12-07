@@ -3870,6 +3870,17 @@ fn queue_buttons_fingerprint(buttons: &[QueueButtonData], hash: &mut impl std::h
 /// Distinguishes the several MPRIS bus names one process claims.
 static NEXT_MPRIS_INDEX: AtomicUsize = AtomicUsize::new(0);
 
+/// Install `*ring*` as the process-wide `rustls` crypto provider.
+///
+/// `reqwest` is built with `rustls-no-provider` so it does not pull
+/// `aws-lc-rs` and CMake into the build; `rustls` 0.23.48 deprecated
+/// `ring::default_provider` for lacking post-quantum key exchange. An error
+/// means another caller already installed a provider, which is fine.
+#[allow(deprecated)]
+pub(crate) fn install_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 pub fn run_app() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -3895,7 +3906,7 @@ pub fn run_app() -> ExitCode {
     // crypto backend to the application. ring rather than aws-lc-rs: it is what
     // the rest of this author's Rust already uses, and it does not want cmake.
     // An error here means something else installed one first, which is fine.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_tls_provider();
 
     match start() {
         Ok(()) => ExitCode::SUCCESS,
@@ -21654,7 +21665,7 @@ mod tests {
     #[tokio::test]
     async fn a_sweep_says_so_without_being_asked_to() {
         // This one may be the first test in the process to build a client.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _commands) = selection_tests::backend(&http);
         let Ok(discovery) = Discovery::bind() else {
@@ -21697,7 +21708,7 @@ mod tests {
     #[test]
     fn what_the_window_is_told_moves_with_the_count() {
         // This one may be the first test in the process to build a client.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _commands) = selection_tests::backend(&http);
 
@@ -23273,7 +23284,7 @@ mod tests {
             Start, UPGRADE_PATIENCE, UPGRADE_SILENCE, UPGRADE_SILENCE_UNANSWERED, follow_upgrade,
         };
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _commands) = selection_tests::backend(&http);
 
@@ -23348,7 +23359,7 @@ mod tests {
         use super::unanswered;
         use fake_player::Player;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
 
         // Nothing listens on port 9, and a short timeout keeps this quick
@@ -23517,7 +23528,7 @@ mod selection_tests {
     /// Two players and the loop that carries commands to them.
     async fn two_players() -> (Backend, Player, Player) {
         // As `run` does, before the first client is built.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let first = Player::start().await;
         let second = Player::start().await;
@@ -23587,7 +23598,7 @@ mod selection_tests {
     /// and read back as the badge, the line under the sleeve and the queue row.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_paused_player_keeps_the_badge_it_was_playing_with() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -23645,7 +23656,7 @@ mod selection_tests {
     /// written down.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_window_opened_on_a_pause_shows_what_the_last_run_heard() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -23709,7 +23720,7 @@ mod selection_tests {
     /// another track. Where it has heard the decoder itself, that wins.
     #[test]
     fn the_file_speaks_where_the_run_has_nothing_for_the_track() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let id = DeviceId::new([192u8, 0, 2, 1], 11000);
         let entry = || Entry {
@@ -23777,7 +23788,7 @@ mod selection_tests {
     /// file had for it, and what the decoder names is written down.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_poll_reads_the_file_and_writes_to_it() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -23822,7 +23833,7 @@ mod selection_tests {
     /// lends the row its tier.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_queue_is_redrawn_when_the_player_leaves_it_for_a_station() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -27700,7 +27711,7 @@ mod selection_tests {
     /// on the desktop's media controls.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_player_that_changes_address_moves_instead_of_doubling() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _rx) = backend(&http);
@@ -27787,7 +27798,7 @@ mod selection_tests {
     /// left to the command that follows a move, `Command::Carried`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_move_carries_the_highlight_to_the_new_address() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         // Nothing drains the channel in this harness, so nothing following
@@ -27859,7 +27870,7 @@ mod selection_tests {
     /// that statement publishes.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_move_onto_an_untracked_address_publishes_nothing() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _rx) = backend(&http);
@@ -27908,7 +27919,7 @@ mod selection_tests {
     /// pins nothing that draws.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queue_taken_from_the_selected_player_is_asked_for_again() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         // What the address holds now, and what the re-read has to find: a
@@ -28014,7 +28025,7 @@ mod selection_tests {
     /// A selected player that hangs up on every read of its queue, and the
     /// read that has just failed against it.
     async fn a_failed_queue_read() -> (Backend, Player, mpsc::UnboundedReceiver<Command>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, rx) = backend(&http);
@@ -28035,7 +28046,7 @@ mod selection_tests {
     /// something. Driven through the poll, which is where that read starts.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_replaced_queue_whose_read_fails_is_read_again() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _rx) = backend(&http);
@@ -28122,7 +28133,7 @@ mod selection_tests {
     /// says so reads the new one itself.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queue_read_is_not_made_again_for_a_queue_the_player_has_replaced() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _rx) = backend(&http);
@@ -28189,7 +28200,7 @@ mod selection_tests {
     /// port is not.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_second_zone_on_the_same_box_is_not_a_move() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _rx) = backend(&http);
@@ -28233,7 +28244,7 @@ mod selection_tests {
     /// schedule: with the registry held, nothing may allow a host.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_host_is_allowed_art_under_the_registry_lock() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _rx) = backend(&http);
 
@@ -28300,7 +28311,7 @@ mod selection_tests {
     /// Another player answering is not the first one having moved.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_second_player_is_not_mistaken_for_one_that_moved() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let kitchen = Player::start().await;
         let study = Player::start().await;
@@ -28351,7 +28362,7 @@ mod selection_tests {
     /// all run.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_player_remembered_at_the_address_it_left_is_retired_when_it_announces() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let live = Player::start().await;
         // Held, as a real player holds a long poll. The first answer is what
@@ -28439,7 +28450,7 @@ mod selection_tests {
     /// in place of the answer either.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_remembered_identity_gives_way_to_the_address_answering_for_itself() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let here = Player::start().await;
         let blank = Player::start().await;
@@ -28512,7 +28523,7 @@ mod selection_tests {
     /// answered as itself.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_move_is_confirmed_only_by_the_player_that_claimed_it() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let speaker = Player::start().await;
         let (backend, _rx) = backend(&http);
@@ -28611,7 +28622,7 @@ mod selection_tests {
     /// where it was.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_announcement_ends_the_poll_backoff() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _rx) = backend(&http);
@@ -28676,7 +28687,7 @@ mod selection_tests {
     /// it, and hands the selection to a player that answers.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_player_that_is_not_responding_can_be_forgotten() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let live = Player::start().await;
         let (backend, rx) = backend(&http);
@@ -28849,7 +28860,7 @@ mod selection_tests {
     /// running for a row that has gone.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_player_that_answers_or_is_installing_is_not_forgotten() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _rx) = backend(&http);
 
@@ -28905,7 +28916,7 @@ mod selection_tests {
     /// presets here.
     #[tokio::test(flavor = "multi_thread")]
     async fn forgetting_a_row_leaves_no_selection_on_nothing() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _rx) = backend(&http);
 
@@ -28964,7 +28975,7 @@ mod selection_tests {
     /// leave — and ask it about firmware for a row that was not there.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_answer_landing_after_a_forget_does_not_bring_the_player_back() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _rx) = backend(&http);
@@ -29034,7 +29045,7 @@ mod selection_tests {
     /// has to fail within them, here as on a machine that drops the
     /// connection rather than refusing it; see [`until_within`].
     fn timed_client() -> reqwest::Client {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         bluos::client::http_client().expect("a client")
     }
 
@@ -29532,7 +29543,7 @@ mod selection_tests {
     /// none — and where somebody else has moved it since, it is theirs.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_selection_read_back_lands_on_a_row() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _rx) = backend(&http);
         let at = |n| DeviceId::new(std::net::Ipv4Addr::new(127, 0, 0, n), 11000);
@@ -29610,7 +29621,7 @@ mod selection_tests {
     /// this passes without the gap being exercised.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_player_tracked_as_the_last_row_is_forgotten_is_selected() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _rx) = backend(&http);
         let at = |n| DeviceId::new(std::net::Ipv4Addr::new(127, 0, 0, n), 11000);
@@ -29657,7 +29668,7 @@ mod selection_tests {
     /// held, drawn as no player at all. Written as the ordering, as above.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_forget_whose_choice_moves_away_meanwhile_lands_on_a_row() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _rx) = backend(&http);
         let at = |n| DeviceId::new(std::net::Ipv4Addr::new(127, 0, 0, n), 11000);
@@ -29709,7 +29720,7 @@ mod selection_tests {
     /// the selection, past its check, while the player moves.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_move_onto_a_player_that_moves_away_meanwhile_goes_back() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, rx) = backend(&http);
         let at = |n| DeviceId::new(std::net::Ipv4Addr::new(127, 0, 0, n), 11000);
@@ -29787,7 +29798,7 @@ mod selection_tests {
     /// answer leaves it there.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_answer_folded_in_as_its_player_is_forgotten_is_taken_back_out() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _rx) = backend(&http);
@@ -29830,7 +29841,7 @@ mod selection_tests {
     /// entries on two hosts answering to it, and moved neither.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_answer_takes_its_player_off_the_hosts_it_has_left() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _rx) = backend(&http);
@@ -29888,7 +29899,7 @@ mod selection_tests {
     /// back for every multi-zone box. The port says which zone is which.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_zones_of_a_box_that_moved_follow_it_port_by_port() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _rx) = backend(&http);
         let identity = identity_from_mac("00:11:22:33:44:55").unwrap();
@@ -29962,7 +29973,7 @@ mod selection_tests {
     /// nothing to move and turned up as a fresh row with none of that.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_zone_that_has_moved_does_not_take_the_one_left_behind() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         // The zone that moved, answering at its new address as the box.
         let zone = Player::start().await;
@@ -30065,7 +30076,7 @@ mod selection_tests {
     /// answer is written in, once the move is past its read.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_answer_landing_as_a_move_is_written_down_confirms_it() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let live = Player::start().await;
         let (backend, _rx) = backend(&http);
@@ -30235,7 +30246,7 @@ mod selection_tests {
     /// said about itself.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_card_offers_grouping_only_where_the_request_can_work() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let master = Player::start().await;
         let live = Player::start().await;
@@ -30352,7 +30363,7 @@ mod selection_tests {
     /// reach here; that nothing is sent is what can be seen.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_press_on_group_asks_nothing_about_a_player_that_cannot_answer() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let master = Player::start().await;
         let live = Player::start().await;
@@ -30386,7 +30397,7 @@ mod selection_tests {
     /// grouping request goes to it, and each would only sit out a timeout.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_selected_player_that_is_not_answering_is_asked_nothing() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         // Answering on the loopback, but drawn as not answering, so whatever
         // the app would have sent it is seen.
@@ -30420,7 +30431,7 @@ mod selection_tests {
     /// to let it go, and only while the selected player still lists it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_member_that_has_stopped_answering_can_still_be_ungrouped() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let master = Player::start().await;
         let (backend, rx) = backend(&http);
@@ -30468,7 +30479,7 @@ mod selection_tests {
     /// reached held up everyone after it while the selected player tried.
     #[tokio::test(flavor = "multi_thread")]
     async fn group_all_leaves_out_players_that_cannot_join() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let master = Player::start().await;
         let live = Player::start().await;
@@ -30535,7 +30546,7 @@ mod selection_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn back_to_back_grouping_writes_serialize_through_the_masters_write_lane() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let master = Player::start().await;
         master.delay("/AddSlave", SLOW);
@@ -30736,7 +30747,7 @@ mod selection_tests {
     /// it says it only for the player selected and only with no screen up.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_pane_says_why_it_stands_in_and_only_for_the_player_selected() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _commands) = backend(&http);
         let kitchen = DeviceId::new(std::net::Ipv4Addr::new(192, 0, 2, 1), 11000);
@@ -32157,7 +32168,7 @@ mod selection_tests {
     /// answering, and is drawn answering while it is left out.
     #[tokio::test]
     async fn group_all_names_the_update_that_leaves_nobody_to_group() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _commands) = backend(&http);
         let at = |last| DeviceId::new(std::net::Ipv4Addr::new(192, 0, 2, last), 11000);
@@ -32224,7 +32235,7 @@ mod selection_tests {
     /// unretired `Poll` and leave duplicate live pollers behind.
     #[tokio::test]
     async fn retired_follow_does_not_rebind_to_readopted_entry() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         // Match /Status's <syncStat> to /SyncStatus's etag so a single healthy
@@ -32295,7 +32306,7 @@ mod selection_tests {
     /// timeout.
     #[tokio::test]
     async fn retired_follow_exits_while_initial_sync_is_stalled() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         // Accept connections and hold them open silently without replying.
@@ -32336,7 +32347,7 @@ mod selection_tests {
         use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -32453,7 +32464,7 @@ mod selection_tests {
     /// `told_about_update`, `highlighted`, `standing_in`) just as `forget` does.
     #[tokio::test]
     async fn moved_here_cleans_or_migrates_player_scoped_state() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _rx) = backend(&http);
         let identity = identity_from_mac("00:11:22:33:44:77").unwrap();
@@ -32525,7 +32536,7 @@ mod selection_tests {
     /// old entry and move `selected` only to drop the new entry at the cap.
     #[tokio::test]
     async fn adopt_move_over_cap_does_not_orphan_selection() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _rx) = backend(&http);
 
@@ -32733,7 +32744,7 @@ mod selection_tests {
     /// with the Help menu.
     #[test]
     fn publish_help_does_nothing_when_another_pane_is_active() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let (backend, _rx) = backend(&http);
 
@@ -32867,7 +32878,7 @@ mod thumbnail_tests {
     /// outstanding set and then asks nothing at all.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_status_that_moves_nothing_does_not_rebuild_the_queue() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -33126,7 +33137,7 @@ mod thumbnail_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_superseded_queue_loader_stops_where_it_is() {
         // As `run` does, before the first client is built.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -33187,7 +33198,7 @@ mod thumbnail_tests {
     /// `Artwork::make_way`.
     #[tokio::test(flavor = "multi_thread")]
     async fn no_cover_is_asked_of_a_player_while_its_queue_is_read() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -33271,7 +33282,7 @@ mod thumbnail_tests {
     /// drawing them counts as a use.
     #[tokio::test]
     async fn the_queue_keeps_its_covers_through_an_evening_of_sleeves() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -33317,7 +33328,7 @@ mod thumbnail_tests {
     /// moves, and nothing is asked for again while nothing was let go of.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queue_cover_let_go_between_tracks_is_asked_for_once_more() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -33388,7 +33399,7 @@ mod thumbnail_tests {
         tracks: u32,
         serving: Arc<std::sync::atomic::AtomicBool>,
     ) -> (Backend, Player) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -33494,7 +33505,7 @@ mod thumbnail_tests {
     /// aborts the one it replaces instead.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_walk_that_is_replaced_gives_its_permits_back_at_once() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -33571,7 +33582,7 @@ mod thumbnail_tests {
     /// walk, so they fill last.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_grown_queue_walks_on_rather_than_starting_again() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -33644,7 +33655,7 @@ mod thumbnail_tests {
     /// test below this one.
     #[tokio::test(flavor = "current_thread")]
     async fn a_queue_walk_takes_its_number_before_it_is_spawned() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -33711,7 +33722,7 @@ mod thumbnail_tests {
     /// run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_page_measured_against_a_queue_that_was_re_read_stands_down() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -33824,7 +33835,7 @@ mod thumbnail_tests {
     /// would take a number from has not moved.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_walk_is_registered_before_it_can_run() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -33913,7 +33924,7 @@ mod thumbnail_tests {
     /// session.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queue_page_leaves_the_walk_above_it_running() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -34066,7 +34077,7 @@ mod thumbnail_tests {
     async fn the_record_of_what_is_drawn_keeps_the_windows_places() {
         use bluos::screen::{Section, SectionKind};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -34150,7 +34161,7 @@ mod thumbnail_tests {
     /// one of them stood between an add and the queue showing it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_long_list_asks_for_the_covers_on_screen_and_no_further() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -34180,7 +34191,7 @@ mod thumbnail_tests {
     /// rows around them, and never for the ones scrolled past.
     #[tokio::test(flavor = "multi_thread")]
     async fn scrolling_asks_for_the_rows_that_come_into_view() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -34221,7 +34232,7 @@ mod thumbnail_tests {
     /// the app's reads it back from the copy it wrote.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_row_scrolled_back_to_asks_again_for_a_cover_the_cache_let_go() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -34324,7 +34335,7 @@ mod thumbnail_tests {
     /// pane back finds it gone, and that is what wakes the task now.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_header_let_go_behind_now_playing_is_asked_for_when_it_closes() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -34402,7 +34413,7 @@ mod thumbnail_tests {
     async fn a_screen_too_big_for_the_cache_asks_for_each_cover_once_per_rest() {
         use bluos::screen::{Section, SectionKind};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -34522,7 +34533,7 @@ mod thumbnail_tests {
     /// the same screen looks like to it, and nothing stands it down.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_task_for_a_screen_moved_on_from_asks_for_nothing_more() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -34558,7 +34569,7 @@ mod thumbnail_tests {
     /// those covers a second time.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_page_reaches_the_task_already_following_the_screen() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -34624,7 +34635,7 @@ mod thumbnail_tests {
     async fn a_page_into_the_middle_section_gets_the_covers_it_brought() {
         use bluos::screen::{Section, SectionKind};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, rx) = backend(&http);
@@ -34763,7 +34774,7 @@ mod thumbnail_tests {
     /// the newest, whatever order the runtime reached the pages in.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_list_paged_over_and_over_keeps_only_the_newest_walks() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -34893,7 +34904,7 @@ mod thumbnail_tests {
     /// of the list is ever fetched.
     #[tokio::test(flavor = "multi_thread")]
     async fn rows_a_stopped_walk_had_not_reached_are_still_fetched() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -35172,7 +35183,7 @@ mod thumbnail_tests {
     /// without saying so; the announcement has a test of its own, below.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_walk_trims_the_list_as_the_walks_above_it_wake_up() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let player = Player::start().await;
         let artwork = Arc::new(Artwork::in_memory(reqwest::Client::new(), Arc::default()));
         artwork.remember_player(player.address().ip());
@@ -35281,7 +35292,7 @@ mod thumbnail_tests {
         const WALKS: usize = WALKS_AT_ONCE + 3;
         const EACH: u32 = 4;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let player = Player::start().await;
         let address = player.address();
         let artwork = Arc::new(Artwork::in_memory(reqwest::Client::new(), Arc::default()));
@@ -35482,7 +35493,7 @@ mod thumbnail_tests {
         const WALKS: usize = WALKS_AT_ONCE + 1;
         const EACH: u32 = 4;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let player = Player::start().await;
         let address = player.address();
         let artwork = Arc::new(Artwork::in_memory(reqwest::Client::new(), Arc::default()));
@@ -35672,7 +35683,7 @@ mod thumbnail_tests {
     /// also need.
     #[tokio::test(flavor = "multi_thread")]
     async fn one_list_redraws_at_its_own_rate_however_many_walks_it_has() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -35750,7 +35761,7 @@ mod thumbnail_tests {
     /// follows the view over it.
     #[tokio::test(flavor = "multi_thread")]
     async fn backing_out_of_a_screen_stops_its_cover_walks() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, commands) = backend(&http);
@@ -35847,7 +35858,7 @@ mod thumbnail_tests {
     /// record to the publisher's answer and the fetching to the record.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_walk_fetches_a_things_picture_whatever_it_is_called() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);
@@ -35908,7 +35919,7 @@ mod thumbnail_tests {
     /// row at a time first, so a failure says which.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_publisher_draws_a_thing_by_its_picture_whatever_it_is_called() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let http = reqwest::Client::new();
         let player = Player::start().await;
         let (backend, _commands) = backend(&http);

@@ -2013,11 +2013,13 @@ mod tests {
         // https for cover art, and feature unification means reqwest here
         // demands a provider too. Installing it repeatedly is harmless — the
         // second call reports that one is already in place.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         Client::new("192.0.2.155:11000".parse().unwrap()).unwrap()
     }
 
     fn client_at(addr: std::net::SocketAddr) -> Client {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         Client::new(format!("{addr}").parse().unwrap()).unwrap()
     }
@@ -2392,6 +2394,7 @@ mod tests {
             }
         }
 
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = builder()
             .connect_timeout(Duration::from_millis(50))
@@ -2547,6 +2550,7 @@ mod tests {
     async fn get_form_submission_preserves_fragment_and_skips_empty_query() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2660,6 +2664,7 @@ mod tests {
     async fn submit_form_returns_external_oauth_and_sovi_redirects_without_fetching() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

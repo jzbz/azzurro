@@ -1040,7 +1040,7 @@ mod tests {
     async fn a_player_that_has_gone_quiet_is_not_playing() {
         // As `run` does, before the first client is built. Nothing here
         // sends a request; the client is only what an `Entry` is made of.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
         let id = DeviceId::new(std::net::Ipv4Addr::LOCALHOST, 11000);
         let http = reqwest::Client::new();
         let (commands, _commands_rx) = mpsc::unbounded_channel();

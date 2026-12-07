@@ -1985,7 +1985,7 @@ mod tests {
     /// is and however its address was written when it was found.
     #[test]
     fn a_player_in_shared_space_or_found_over_ipv6_keeps_its_own_art() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
         let art = Artwork::in_memory(reqwest::Client::new(), Players::default());
 
         art.remember_player("100.101.102.103".parse().expect("an address"));
@@ -2004,7 +2004,7 @@ mod tests {
     /// module's checks, so what it is given has to be safe to hand over.
     #[tokio::test]
     async fn the_desktop_gets_the_cover_on_disk_or_a_url_this_would_fetch() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
         let dir = std::env::temp_dir().join(format!("azzurro-desktop-art-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a temp dir");
@@ -2051,7 +2051,7 @@ mod tests {
     fn a_players_own_address_is_allowed_once_it_is_adopted() {
         // `run_app` does this for the real binary; a test builds a client
         // without going through it. Idempotent, so several tests may call it.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
 
         let art = Artwork::new(reqwest::Client::new(), Players::default());
         let own = "http://192.168.1.155:11000/Artwork?service=LocalMusic";
@@ -2237,7 +2237,7 @@ mod tests {
 
     /// An [`Artwork`] for a test of the memory cache alone.
     fn decoding_only() -> Artwork {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
         Artwork::in_memory(reqwest::Client::new(), Players::default())
     }
 
@@ -2445,7 +2445,7 @@ mod tests {
     /// An [`Artwork`] caching into `dir`, with a player adopted on the
     /// loopback so the server above counts as one.
     fn art_in(dir: &std::path::Path) -> Artwork {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
         let art = Artwork {
             disk: Some(dir.to_path_buf()),
             ..Artwork::in_memory(reqwest::Client::new(), Players::default())
@@ -2520,7 +2520,7 @@ mod tests {
 
     /// A full cache, with `first` decoded before everything else in it.
     fn full_behind(first: &[&str]) -> Artwork {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
         let art = Artwork::in_memory(reqwest::Client::new(), Players::default());
         for url in first {
             art.note_arrival(url, THUMB);
@@ -2830,7 +2830,7 @@ mod tests {
         // process-global and `reqwest::Client::new` panics without one, so a
         // test that leaves it to a neighbour passes or fails on the order the
         // harness happens to run them in.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
         let art = Artwork::in_memory(reqwest::Client::new(), Players::default());
 
         let address = |n: usize| {
@@ -3192,7 +3192,7 @@ mod tests {
     async fn making_way_on_one_host_does_not_starve_other_hosts() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
         // `host_a` never dials because `make_way` parks its fetches before any
         // connection opens; `host_b` binds 127.0.0.1, which works on macOS
         // (where 127.0.0.2 is not configured on lo0 by default) as well as

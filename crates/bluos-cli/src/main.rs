@@ -150,6 +150,9 @@ async fn main() -> Result<()> {
     // reqwest is built with `rustls-no-provider` for the sake of the GUI's
     // cover art, and panics on the first client unless something has chosen a
     // backend. Nothing here speaks https, but the choice is per-process.
+    // rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum
+    // key exchange; ring stays chosen to avoid aws-lc-rs and CMake.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let cli = Cli::parse();

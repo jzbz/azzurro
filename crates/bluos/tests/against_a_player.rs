@@ -11,6 +11,7 @@ use fake_player::{Player, fixtures};
 
 /// Build a client pointed at the fake, with TLS wired up the way the app does.
 async fn client_for(player: &Player) -> bluos::client::Client {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     bluos::client::Client::new(player.id()).expect("a client")
 }
