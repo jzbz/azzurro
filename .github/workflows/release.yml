@@ -14,11 +14,14 @@
 # publishes nothing, allows itself two third-party actions; this does not.
 # flatpak-builder comes from apt rather than from an action for the same reason.
 #
-# What is deliberately NOT published here is a bare Linux binary. One built on
-# a current distribution needs a glibc newer than Debian, Ubuntu LTS or Fedora
-# ship, and links fontconfig, freetype, sqlite3, png, brotli, bz2 and expat
-# from the host besides — so it runs almost nowhere except the machine that
-# built it. The Flatpak carries its own runtime and is the portable artifact.
+# What is deliberately NOT published here is a bare host Linux binary. One
+# built on a current distribution needs a glibc newer than Debian, Ubuntu LTS
+# or Fedora ship, and links fontconfig, freetype, sqlite3, png, brotli, bz2 and
+# expat from the host besides — so it runs almost nowhere except the machine
+# that built it. The Flatpak carries its own runtime and is the portable
+# artifact; the Linux tarball packs that same /app tree built against
+# org.freedesktop.Platform so extra-data Flatpak repositories (such as
+# FlatPark) can unpack it into the runtime without duplicating the build.
 name: Release
 
 on:
@@ -330,10 +333,32 @@ jobs:
           sha256sum "$NAME"
           ls -lh "$NAME"
 
+      # The same /app tree packed as a tarball for extra-data Flatpak
+      # repositories (such as FlatPark), which unpack an upstream archive into
+      # org.freedesktop.Platform at install time rather than accepting a
+      # .flatpak bundle. Built from the Flatpak staging tree, so it targets
+      # the same runtime ABI at no extra compile cost.
+      - name: Archive
+        run: |
+          set -euo pipefail
+          ROOT="azzurro-${TAG}-linux-${{ matrix.arch }}"
+          STAGE=$(mktemp -d)
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p "$STAGE/$ROOT"
+          cp -a build/files/. "$STAGE/$ROOT/"
+          rm -rf "$STAGE/$ROOT/lib/debug" "$STAGE/$ROOT/manifest.json" "$STAGE/$ROOT/share/app-info"
+          rmdir --ignore-fail-on-non-empty "$STAGE/$ROOT/lib" 2>/dev/null || true
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            -C "$STAGE" -czf "${ROOT}.tar.gz" "$ROOT"
+          sha256sum "${ROOT}.tar.gz"
+          ls -lh "${ROOT}.tar.gz"
+
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: flatpak-${{ matrix.arch }}
-          path: '*.flatpak'
+          path: |
+            azzurro-${{ env.TAG }}-${{ matrix.arch }}.flatpak
+            azzurro-${{ env.TAG }}-linux-${{ matrix.arch }}.tar.gz
 
   # Wired into `release` below, which needs this job and uploads its .exe
   # files: Windows ships in every release and the winget manifests point at an
@@ -863,6 +888,7 @@ jobs:
           shopt -s nullglob
           exes=(*.exe)
           flatpaks=(*.flatpak)
+          tarballs=(*.tar.gz)
           if [ "${#exes[@]}" -eq 0 ]; then
             echo "::error::no Windows exe was collected, so there is nothing to publish"
             exit 1
@@ -871,9 +897,16 @@ jobs:
             echo "::error::no Flatpak bundle was collected for either architecture"
             exit 1
           fi
+          if [ "${#tarballs[@]}" -eq 0 ]; then
+            echo "::error::no Linux tarball was collected for either architecture"
+            exit 1
+          fi
           for arch in x86_64 aarch64; do
             if [ ! -e "azzurro-${TAG}-${arch}.flatpak" ]; then
               echo "::warning::no $arch Flatpak was built; attaching the rest without it"
+            fi
+            if [ ! -e "azzurro-${TAG}-linux-${arch}.tar.gz" ]; then
+              echo "::warning::no $arch Linux tarball was built; attaching the rest without it"
             fi
           done
           ls -lh "${files[@]}"
@@ -995,18 +1028,20 @@ jobs:
             echo "::warning::not $BUILD_SHA, so it was deleted. Sign this run's macos-universal"
             echo "::warning::artifact with packaging/macos-sign.sh and upload that instead."
           fi
-          # Likewise a Flatpak of another commit that this run is not
-          # replacing, which happens when the tag moved and one architecture's
-          # build failed this time: it would stay beside this commit's files.
+          # Likewise a Flatpak or Linux tarball of another commit that this run
+          # is not replacing, which happens when the tag moved and one
+          # architecture's build failed this time: it would stay beside this
+          # commit's files.
           if [ "$built" != "$BUILD_SHA" ]; then
             for arch in x86_64 aarch64; do
-              name="azzurro-$TAG-$arch.flatpak"
-              if grep -Fqx "$name" <<<"$assets" && [ ! -e "$name" ]; then
-                gh release delete-asset "$TAG" "$name" \
-                  --repo "$GITHUB_REPOSITORY" --yes
-                echo "::warning::$TAG carried $name built from ${built:-an unrecorded commit},"
-                echo "::warning::not $BUILD_SHA, and this run built no $arch Flatpak, so it was deleted."
-              fi
+              for name in "azzurro-$TAG-$arch.flatpak" "azzurro-$TAG-linux-$arch.tar.gz"; do
+                if grep -Fqx "$name" <<<"$assets" && [ ! -e "$name" ]; then
+                  gh release delete-asset "$TAG" "$name" \
+                    --repo "$GITHUB_REPOSITORY" --yes
+                  echo "::warning::$TAG carried $name built from ${built:-an unrecorded commit},"
+                  echo "::warning::not $BUILD_SHA, and this run did not build it, so it was deleted."
+                fi
+              done
             done
           fi
 
