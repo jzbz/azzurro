@@ -185,19 +185,24 @@ client.
 
 ## Installing
 
-Releases carry a Flatpak bundle for `x86_64` and `aarch64`, a universal `.app`
-for macOS, and for Windows one self-contained `.exe` and a per-user installer
-around that same `.exe`. The macOS bundle is signed with a Developer ID and
-notarized by Apple, so it opens without being allowed past Gatekeeper by hand;
-neither Windows file is signed, so SmartScreen warns the first time one
+On Linux, Azzurro is on [FlatPark](https://flatpark.org/apps/blue.azzurro.Azzurro)
+for `x86_64` and `aarch64` (add the remote once, then install), and each release
+also carries standalone `.flatpak` bundles. Releases also carry a universal
+`.app` for macOS, and for Windows one self-contained `.exe` and a per-user
+installer around that same `.exe`. The macOS bundle is signed with a Developer
+ID and notarized by Apple, so it opens without being allowed past Gatekeeper by
+hand; neither Windows file is signed, so SmartScreen warns the first time one
 downloaded in a browser is run, and then lets you through. Installing through
 winget avoids that warning.
 
 ```bash
-brew install --cask jzbz/tap/azzurro               # macOS, from the tap
-flatpak install ./azzurro-*.flatpak                # Linux, from the bundle
-winget install Azzurro.Azzurro                     # Windows, from winget's repository
+flatpak remote-add flatpark https://dl.flatpark.org/flatpark.flatpakrepo  # Linux, add FlatPark once
+flatpak install flatpark blue.azzurro.Azzurro                             # Linux, from FlatPark
+brew install --cask jzbz/tap/azzurro                                      # macOS, from the tap
+winget install Azzurro.Azzurro                                            # Windows, from winget's repository
 ```
+
+Or install a downloaded bundle directly with `flatpak install ./azzurro-*.flatpak`.
 
 The installer, `azzurro-vX.Y.Z-x86_64-setup.exe` from the release after 0.1.0
 on, installs Azzurro for your account only and without asking for an
@@ -212,8 +217,8 @@ community repository since 2026-10-07, starting with 0.2.0's installer.
 `packaging/winget/README.md` has the detail.
 
 Every release ships a `SHA256SUMS` signed with the maintainer's PGP key. It is
-the one artifact that survives a compromise of GitHub, winget or the Homebrew
-tap, so it is worth checking before trusting any of them:
+the one artifact that survives a compromise of GitHub, FlatPark, winget or the
+Homebrew tap, so it is worth checking before trusting any of them:
 
 ```bash
 gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c SHA256SUMS
