@@ -278,8 +278,8 @@ The release builds use [Slint](https://slint.dev) under its royalty-free
 licence, which asks for this badge:
 
 <a href="https://slint.dev"><picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/made-with-slint-dark.svg">
-  <img src="docs/made-with-slint-light.svg" alt="Made with Slint" width="110">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/made-with-slint-dark.svg">
+  <img src="docs/images/made-with-slint-light.svg" alt="Made with Slint" width="110">
 </picture></a>
 
 Not affiliated with, endorsed by, or supported by Lenbrook Industries. BluOS,
