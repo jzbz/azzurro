@@ -1,6 +1,6 @@
 import { ListView, ComboBox, LineEdit, Slider, Switch } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
-import { Icon, IconButton, PillButton, Segmented, Scrubber, ClockRoom, Level, Panel, Artwork, Badge, WideButton, TimeField, DayPicker, EmptyState, Modal } from "widgets.slint";
+import { Icon, IconButton, SmoothCircle, SmoothRing, PillButton, Segmented, Scrubber, ClockRoom, Level, Panel, Artwork, Badge, WideButton, TimeField, DayPicker, EmptyState, Modal } from "widgets.slint";
 
 // A bare file import is how Slint registers a custom font: the family the
 // file declares becomes usable as a font-family anywhere, and the file is
@@ -1869,9 +1869,15 @@ component BrowseTile inherits Rectangle {
                 width: 26px;
                 height: 26px;
                 border-radius: self.height / 2;
-                background: #000000a6;
+                background: transparent;
                 opacity: touch.has-hover || dots.has-hover ? 1.0 : 0.0;
                 animate opacity { duration: Theme.quick; }
+
+                SmoothCircle {
+                    width: parent.width;
+                    height: parent.height;
+                    fill-color: #000000a6;
+                }
 
                 Icon {
                     glyph: Icons.menu;
@@ -1913,9 +1919,15 @@ component BrowseTile inherits Rectangle {
                 width: 42px;
                 height: 42px;
                 border-radius: self.height / 2;
-                background: #000000b8;
+                background: transparent;
                 opacity: touch.has-hover ? 1.0 : 0.0;
                 animate opacity { duration: Theme.quick; easing: ease-out; }
+
+                SmoothCircle {
+                    width: parent.width;
+                    height: parent.height;
+                    fill-color: #000000b8;
+                }
 
                 Icon {
                     // Nudged right by an eighth of its width: a triangle's
@@ -1939,9 +1951,19 @@ component BrowseTile inherits Rectangle {
                 width: 26px;
                 height: 26px;
                 border-radius: self.height / 2;
-                background: #0a0e14cc;
-                border-width: 1px;
-                border-color: #ffffff30;
+                background: transparent;
+
+                SmoothCircle {
+                    width: parent.width;
+                    height: parent.height;
+                    fill-color: #0a0e14cc;
+                }
+
+                SmoothRing {
+                    width: parent.width;
+                    height: parent.height;
+                    ring-color: #ffffff30;
+                }
 
                 Icon {
                     glyph: Icons.sounding;
@@ -5072,11 +5094,10 @@ export component AppWindow inherits Window {
                                             VerticalLayout {
                                                 alignment: center;
 
-                                                Rectangle {
+                                                SmoothCircle {
                                                     width: 6px;
                                                     height: 6px;
-                                                    border-radius: 3px;
-                                                    background: Theme.accent;
+                                                    fill-color: Theme.accent;
                                                 }
                                             }
 
@@ -5326,11 +5347,10 @@ export component AppWindow inherits Window {
                                             VerticalLayout {
                                                 alignment: center;
 
-                                                Rectangle {
+                                                SmoothCircle {
                                                     width: 6px;
                                                     height: 6px;
-                                                    border-radius: 3px;
-                                                    background: Theme.accent;
+                                                    fill-color: Theme.accent;
                                                 }
                                             }
 

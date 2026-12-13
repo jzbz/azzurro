@@ -25,6 +25,24 @@ export component Icon inherits Image {
     height: 18px;
 }
 
+// HiDPI-smooth vector circles rasterized via Slint's resvg pipeline, avoiding
+// femtovg's half-pixel fringe stair-stepping on small circular Rectangles.
+export component SmoothCircle inherits Image {
+    in property <brush> fill-color: Theme.text;
+    accessible-role: none;
+    source: @image-url("icons/circle-fill.svg");
+    image-fit: contain;
+    colorize: root.fill-color;
+}
+
+export component SmoothRing inherits Image {
+    in property <brush> ring-color: Theme.border-strong;
+    accessible-role: none;
+    source: @image-url("icons/circle-ring.svg");
+    image-fit: contain;
+    colorize: root.ring-color;
+}
+
 // A round button with a glyph in it. The transport controls, and every small
 // affordance that would otherwise need a word.
 export component IconButton inherits Rectangle {
@@ -627,9 +645,7 @@ export component Scrubber inherits Rectangle {
         width: 11px;
         height: 11px;
         border-radius: self.height / 2;
-        background: root.always-handle ? #ffffff : Theme.accent;
-        border-width: root.always-handle ? 1px : 0px;
-        border-color: Theme.border-strong;
+        background: transparent;
         drop-shadow-blur: root.always-handle ? 4px : 6px;
         drop-shadow-color: root.always-handle ? #0000004d : Theme.play-glow;
         opacity: root.enabled && (root.always-handle || touch.has-hover || root.dragging) ? 1.0 : 0.0;
@@ -641,6 +657,18 @@ export component Scrubber inherits Rectangle {
         animate x {
             duration: root.dragging ? 0ms : root.glide;
             easing: linear;
+        }
+
+        SmoothCircle {
+            width: parent.width;
+            height: parent.height;
+            fill-color: root.always-handle ? #ffffff : Theme.accent;
+        }
+
+        if root.always-handle: SmoothRing {
+            width: parent.width;
+            height: parent.height;
+            ring-color: Theme.border-strong;
         }
     }
 
