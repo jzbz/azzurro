@@ -204,6 +204,15 @@ winget install Azzurro.Azzurro                                            # Wind
 
 Or install a downloaded bundle directly with `flatpak install ./azzurro-*.flatpak`.
 
+On Nix and NixOS, build the tagged release from the [`jzbz/nur`](https://github.com/jzbz/nur)
+flake (`github:jzbz/azzurro` builds `master` from this repository's `flake.nix`,
+and `nix develop` opens a build shell), or install `pkgs.nur.repos.jz.azzurro`
+from [NUR](https://github.com/nix-community/NUR):
+
+```bash
+nix profile install github:jzbz/nur#azzurro
+```
+
 The installer, `azzurro-vX.Y.Z-x86_64-setup.exe` from the release after 0.1.0
 on, installs Azzurro for your account only and without asking for an
 administrator: Azzurro goes in the Start Menu and in Apps & Features, Win+R
@@ -217,8 +226,8 @@ community repository since 2026-10-07, starting with 0.2.0's installer.
 `packaging/winget/README.md` has the detail.
 
 Every release ships a `SHA256SUMS` signed with the maintainer's PGP key. It is
-the one artifact that survives a compromise of GitHub, FlatPark, winget or the
-Homebrew tap, so it is worth checking before trusting any of them:
+the one artifact that survives a compromise of GitHub, FlatPark, winget, NUR or
+the Homebrew tap, so it is worth checking before trusting any of them:
 
 ```bash
 gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c SHA256SUMS
