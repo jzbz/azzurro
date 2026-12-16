@@ -370,6 +370,7 @@ pub fn parse(xml: &str, base: &str) -> Result<Settings> {
     let mut groups: Vec<Group> = Vec::new();
     let mut setting: Option<Setting> = None;
     let mut seen_root = false;
+    let mut depth: usize = 0;
 
     loop {
         let event = reader
@@ -402,6 +403,7 @@ pub fn parse(xml: &str, base: &str) -> Result<Settings> {
                         "settings nested more than {MAX_NESTING} deep"
                     )));
                 }
+                depth += 1;
                 open(
                     name,
                     &e,
@@ -413,6 +415,7 @@ pub fn parse(xml: &str, base: &str) -> Result<Settings> {
             }
             Event::End(e) => {
                 let qname = e.name();
+                depth = depth.saturating_sub(1);
                 close(
                     local_name(qname.as_ref()),
                     &mut settings,
@@ -426,6 +429,11 @@ pub fn parse(xml: &str, base: &str) -> Result<Settings> {
 
     if !seen_root {
         return Err(Error::Screen("no <settings> element".into()));
+    }
+    if depth != 0 || !groups.is_empty() || setting.is_some() {
+        return Err(Error::Screen(
+            "truncated XML: unclosed element at EOF".into(),
+        ));
     }
     Ok(settings)
 }
@@ -920,5 +928,20 @@ mod tests {
             .map(|s| s.url.clone().unwrap())
             .collect();
         assert!(Arc::ptr_eq(&inherited[0], &inherited[1]));
+    }
+
+    #[test]
+    fn truncated_settings_xml_is_rejected() {
+        for xml in [
+            r#"<settings pageId="audio">"#,
+            r#"<settings pageId="audio"><menuGroup id="g"><setting id="a" class="boolean"/>"#,
+            r#"<settings pageId="audio"><setting id="a" class="boolean">"#,
+        ] {
+            assert!(
+                parse(xml, "http://x").is_err(),
+                "expected truncated XML to fail: {xml}"
+            );
+        }
+        assert!(parse(r#"<settings pageId="audio"/>"#, "http://x").is_ok());
     }
 }

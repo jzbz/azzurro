@@ -5673,9 +5673,37 @@ export component AppWindow inherits Window {
                     // dividing by it — which is also why the captions come off
                     // while one is running.
                     property <length> row-height: 52px;
+                    property <length> band-height: 26px;
                     property <int> from-row: -1;
                     property <int> to-row: -1;
                     property <bool> dragging: self.from-row >= 0;
+
+                    pure function slot-y(row: int) -> length {
+                        return row * self.row-height
+                            + (!self.editing && root.queue-cursor >= 0
+                                ? (row >= root.queue-cursor ? self.band-height : 0px)
+                                  + (row >= root.queue-cursor + 1 ? self.band-height : 0px)
+                                : 0px);
+                    }
+
+                    pure function row-at(target-y: length) -> int {
+                        if (self.editing || root.queue-cursor < 0) {
+                            return Math.clamp(
+                                Math.round(target-y / self.row-height),
+                                0, root.queue.length - 1);
+                        }
+                        return Math.clamp(
+                            target-y < root.queue-cursor * self.row-height
+                                    - (self.row-height - self.band-height) / 2
+                                ? Math.min(root.queue-cursor - 1, Math.round(target-y / self.row-height))
+                                : (target-y < root.queue-cursor * self.row-height
+                                        + (self.row-height + 3 * self.band-height) / 2
+                                    ? root.queue-cursor
+                                    : Math.max(
+                                        root.queue-cursor + 1,
+                                        Math.round((target-y - 2 * self.band-height) / self.row-height))),
+                            0, root.queue.length - 1);
+                    }
 
                     // What a queue button does here. Three of the four never
                     // reach the player from this call: Edit is a flag, Clear
@@ -5788,19 +5816,19 @@ export component AppWindow inherits Window {
                             // dropped; left in the layout and merely not
                             // drawn, the arithmetic that divides the offset by
                             // a constant row height is true again.
-                            if root.queue-cursor >= 0 && i == root.queue-cursor:
+                            if !pane.editing && root.queue-cursor >= 0 && i == root.queue-cursor:
                                 QueueBand {
                                     label: "CURRENTLY PLAYING";
-                                    visible: !pane.dragging && !pane.editing;
+                                    visible: !pane.dragging;
                                 }
 
                             // Guarded on the cursor too: at -1 the test below
                             // read `i == 0` and put UP NEXT over the first row
                             // of a queue with nothing playing.
-                            if root.queue-cursor >= 0 && i == root.queue-cursor + 1:
+                            if !pane.editing && root.queue-cursor >= 0 && i == root.queue-cursor + 1:
                                 QueueBand {
                                     label: "UP NEXT";
-                                    visible: !pane.dragging && !pane.editing;
+                                    visible: !pane.dragging;
                                 }
 
                             // The row sits in a slot of its own so that a drag
@@ -5810,18 +5838,20 @@ export component AppWindow inherits Window {
                                 height: pane.row-height;
 
                                 // Everything between the grabbed row and where
-                                // it would land steps aside by one row, so the
-                                // gap opens where the drop will go.
+                                // it would land steps aside to the neighbour's
+                                // slot so the gap opens where the drop will go,
+                                // accounting for the 26px bands when not in
+                                // Edit mode.
                                 property <length> lift: pane.from-row == i
-                                    ? (pane.to-row - pane.from-row) * pane.row-height
+                                    ? pane.slot-y(pane.to-row) - pane.slot-y(pane.from-row)
                                     : (pane.dragging
                                         && i > pane.from-row
                                         && i <= pane.to-row
-                                        ? -pane.row-height
+                                        ? pane.slot-y(i - 1) - pane.slot-y(i)
                                         : (pane.dragging
                                             && i < pane.from-row
                                             && i >= pane.to-row
-                                            ? pane.row-height
+                                            ? pane.slot-y(i + 1) - pane.slot-y(i)
                                             : 0px));
 
                                 TrackRow {
@@ -5843,9 +5873,7 @@ export component AppWindow inherits Window {
                                     if (pane.from-row < 0) {
                                         pane.from-row = i;
                                     }
-                                    pane.to-row = Math.clamp(
-                                        pane.from-row + Math.round(offset / pane.row-height),
-                                        0, root.queue.length - 1);
+                                    pane.to-row = pane.row-at(pane.slot-y(pane.from-row) + offset);
                                 }
                                 drag-done => {
                                     if (pane.to-row != pane.from-row) {

@@ -1646,22 +1646,94 @@ fn told(status: reqwest::StatusCode, body: &str) -> String {
     snippet(&text)
 }
 
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn strip_terminal_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(256));
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI: runs through the final byte in 0x40..=0x7e.
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    // OSC/DCS/SOS/PM/APC: runs until BEL or ST.
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' || next == '\u{009c}' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(next) if (' '..='~').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\u{009b}' => {
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            '\u{009d}' | '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
+                while let Some(next) = chars.next() {
+                    if next == '\x07' || next == '\u{009c}' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if c.is_control() || is_bidi_control(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The head of a response, for an error message.
 ///
 /// Enough to recognize the document and see which element went wrong, short
 /// enough to sit on one log line. Cut on a character boundary: a player's
 /// track titles are UTF-8 and slicing bytes would panic on the one document
-/// anyone actually needs to read.
+/// anyone actually needs to read. Terminal control sequences and Unicode BiDi
+/// overrides are stripped so a player body cannot forge terminal output.
 fn snippet(body: &str) -> String {
     const LIMIT: usize = 240;
-    if body.len() <= LIMIT {
-        return body.trim().to_owned();
+    let clean = strip_terminal_controls(body);
+    let clean = clean.trim();
+    if clean.len() <= LIMIT {
+        return clean.to_owned();
     }
     let end = (0..=LIMIT)
         .rev()
-        .find(|i| body.is_char_boundary(*i))
+        .find(|i| clean.is_char_boundary(*i))
         .unwrap_or(0);
-    format!("{}…", body[..end].trim())
+    format!("{}…", clean[..end].trim())
 }
 
 /// A long-poll on one player's `/Status`.
@@ -2766,5 +2838,12 @@ mod tests {
                 .await,
             Err(Error::Refused(_))
         ));
+    }
+
+    #[test]
+    fn snippet_strips_terminal_controls_and_bidi_overrides() {
+        let raw =
+            "  \x1b[31merror\x1b[0m: \x1b]0;title\x07bad\u{202E}value\x00\x7f\u{009b}2J\nok  ";
+        assert_eq!(snippet(raw), "error: badvalue ok");
     }
 }

@@ -84,6 +84,10 @@ pub enum Attach {
 pub struct Bridge {
     server: Server<Exported>,
     announced: Mutex<Option<Announced>>,
+    /// Serializes `publish`, `publish_current`, and `publish_offline` across
+    /// their async `art_url` and D-Bus emission points so an older cover fetch
+    /// cannot overwrite a newer track on the bus.
+    publishing: tokio::sync::Mutex<()>,
 }
 
 impl Bridge {
@@ -117,6 +121,7 @@ impl Bridge {
                 Attach::Exported(Box::new(Self {
                     server,
                     announced: Mutex::new(None),
+                    publishing: tokio::sync::Mutex::new(()),
                 }))
             }
             Err(e) if no_session_bus(&e) => {
@@ -135,6 +140,31 @@ impl Bridge {
 
     /// Announce whatever changed since the last status.
     pub async fn publish(&self, status: &Status) {
+        let _guard = self.publishing.lock().await;
+        self.publish_locked(status).await;
+    }
+
+    /// Announce the player's latest recorded status, if it is still reachable.
+    ///
+    /// Used after asynchronous artwork finishes decoding so the bus is updated
+    /// with the current track rather than whichever status was live when the
+    /// fetch started.
+    pub async fn publish_current(&self) {
+        let _guard = self.publishing.lock().await;
+        let status = {
+            let imp = self.server.imp();
+            let guard = imp.registry.lock().unwrap();
+            guard
+                .get(&imp.id)
+                .filter(|entry| entry.view.reachable)
+                .and_then(|entry| entry.status.clone())
+        };
+        if let Some(status) = status {
+            self.publish_locked(&status).await;
+        }
+    }
+
+    async fn publish_locked(&self, status: &Status) {
         let art = self.server.imp().art_url(status).await;
         let current = reading(status, art.clone(), Instant::now());
 
@@ -164,6 +194,7 @@ impl Bridge {
     /// blip does not empty the desktop's media widget, but the player stops
     /// claiming to be playing something nobody can currently see.
     pub async fn publish_offline(&self) {
+        let _guard = self.publishing.lock().await;
         let changed = {
             let mut guard = self.announced.lock().unwrap();
             match guard.as_mut() {
@@ -1068,7 +1099,10 @@ mod tests {
                 }),
                 // A minute ago, so the position has visibly run on since.
                 status_at: Some(Instant::now() - Duration::from_secs(60)),
+                pinned: false,
                 queue: None,
+                queue_base: 0,
+                queue_rev: 0,
                 sync: None,
                 cover_url: None,
                 card_cover: None,

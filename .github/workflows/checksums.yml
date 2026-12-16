@@ -64,13 +64,24 @@ jobs:
           # fails, gh reports "release not found". So a draft that is there,
           # read during a passing API error, looks exactly like a missing one,
           # and the error below says to run this again before believing it.
-          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --json assets --jq '.assets[].name') || {
+          state=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,assets --jq '.isDraft, .assets[].name') || {
             echo "::error::could not read the release for $TAG. gh reports"
             echo "::error::a failed lookup as \"release not found\" too, so run"
             echo "::error::this again before concluding that it is missing."
             exit 1
           }
+          draft=$(sed -n 1p <<<"$state")
+          assets=$(tail -n +2 <<<"$state")
+
+          # Only ever onto a draft, matching release.yml. Re-running this
+          # workflow against a published tag would overwrite SHA256SUMS on a
+          # live release whose assets and signature have already been released.
+          if [ "$draft" != true ]; then
+            echo "::error::$TAG is already published. Its assets are not replaced"
+            echo "::error::after the fact; a changed build needs a new tag."
+            exit 1
+          fi
 
           # A signature over the previous SHA256SUMS does not describe the new
           # one, and leaving it in place would leave a release carrying a

@@ -86,17 +86,22 @@ fn lenient_attribute_value(raw: &str) -> String {
         match c {
             '\r' | '\n' | '\t' => out.push(' '),
             '&' => {
-                if let Some(semi) = rest.find(';') {
-                    let candidate = &rest[..semi];
-                    if !candidate.is_empty()
-                        && !candidate
-                            .chars()
-                            .any(|ch| ch.is_whitespace() || ch == '&' || ch == '<')
-                    {
-                        out.push_str(&entity(candidate));
-                        rest = &rest[semi + 1..];
-                        continue;
+                let mut semi = None;
+                for (i, ch) in rest.char_indices() {
+                    if ch == ';' {
+                        if i > 0 {
+                            semi = Some(i);
+                        }
+                        break;
                     }
+                    if ch.is_whitespace() || ch == '&' || ch == '<' {
+                        break;
+                    }
+                }
+                if let Some(semi) = semi {
+                    out.push_str(&entity(&rest[..semi]));
+                    rest = &rest[semi + 1..];
+                    continue;
                 }
                 out.push('&');
             }
@@ -194,6 +199,19 @@ mod tests {
             attrs.get("subTitle").map(String::as_str),
             Some("A&nbsp;B & &")
         );
+    }
+
+    #[test]
+    fn lenient_attribute_value_stays_linear_with_many_unterminated_ampersands() {
+        let amps = "&".repeat(100_000);
+        assert_eq!(lenient_attribute_value(&amps), amps);
+
+        let repeated = "&abc".repeat(25_000);
+        assert_eq!(lenient_attribute_value(&repeated), repeated);
+
+        let mixed = format!("{}&amp;{}&lt;", "&x".repeat(20_000), "&".repeat(20_000));
+        let expected = format!("{}&{}<", "&x".repeat(20_000), "&".repeat(20_000));
+        assert_eq!(lenient_attribute_value(&mixed), expected);
     }
 
     #[test]

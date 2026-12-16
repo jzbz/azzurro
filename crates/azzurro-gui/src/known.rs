@@ -51,6 +51,10 @@ pub struct Remembered {
     /// address that has not answered with one — pinned by hand and not yet
     /// heard from, or a player whose MAC is not a name.
     pub identity: Option<String>,
+    /// Explicitly pinned by hand (a bare line in the players file, a line with
+    /// a trailing `pinned` token, or added through Add Player). Pinned players
+    /// are tried at startup even when their host is outside local subnets.
+    pub pinned: bool,
 }
 
 /// How many addresses are worth carrying between runs.
@@ -108,21 +112,33 @@ fn read(text: &str) -> Vec<Remembered> {
         // Through the same door as a MAC off the wire, which is what turns
         // whatever separators a hand-edited line has into the one spelling,
         // and refuses the values that name no player.
-        let identity = match (words.next(), words.next()) {
-            (None, _) => None,
-            (Some(mac), None) => {
+        let (identity, pinned) = match (words.next(), words.next(), words.next()) {
+            (None, _, _) => (None, true),
+            (Some("pinned"), None, _) => (None, true),
+            (Some(mac), None, _) => {
                 let identity = crate::identity_from_mac(mac);
                 if identity.is_none() {
                     tracing::warn!("ignoring the MAC on {line:?} in the players file");
                 }
-                identity
+                (identity, false)
             }
-            (Some(_), Some(_)) => {
+            (Some(mac), Some("pinned"), None) => {
+                let identity = crate::identity_from_mac(mac);
+                if identity.is_none() {
+                    tracing::warn!("ignoring the MAC on {line:?} in the players file");
+                }
+                (identity, true)
+            }
+            _ => {
                 tracing::warn!("ignoring all but the address on {line:?} in the players file");
-                None
+                (None, false)
             }
         };
-        players.push(Remembered { id, identity });
+        players.push(Remembered {
+            id,
+            identity,
+            pinned,
+        });
     }
 
     // A file edited by hand, or written by a version of this that had no
@@ -163,11 +179,28 @@ pub fn remember(players: &mut Vec<Remembered>, id: DeviceId) -> bool {
         return false;
     }
 
-    players.push(Remembered { id, identity: None });
+    players.push(Remembered {
+        id,
+        identity: None,
+        pinned: false,
+    });
     if players.len() > MAX_REMEMBERED {
         let dropping = players.len() - MAX_REMEMBERED;
         players.drain(..dropping);
     }
+    true
+}
+
+/// Mark a listed address as explicitly pinned, and say whether that changed
+/// anything.
+pub fn pin(players: &mut [Remembered], id: DeviceId) -> bool {
+    let Some(player) = players.iter_mut().find(|kept| kept.id == id) else {
+        return false;
+    };
+    if player.pinned {
+        return false;
+    }
+    player.pinned = true;
     true
 }
 
@@ -246,6 +279,9 @@ fn body(players: &[Remembered]) -> String {
                 }
                 body.push(digit);
             }
+            if player.pinned {
+                body.push_str(" pinned");
+            }
         }
         body.push('\n');
     }
@@ -298,6 +334,15 @@ mod tests {
         Remembered {
             id: id(raw),
             identity: identity.map(str::to_owned),
+            pinned: false,
+        }
+    }
+
+    fn pinned_at(raw: &str, identity: Option<&str>) -> Remembered {
+        Remembered {
+            id: id(raw),
+            identity: identity.map(str::to_owned),
+            pinned: true,
         }
     }
 
@@ -340,10 +385,10 @@ mod tests {
         let parsed = read(text);
 
         assert_eq!(parsed.len(), 2, "the comment, the blank and the rubbish go");
-        assert_eq!(parsed[0], at("192.168.1.155:11000", None));
+        assert_eq!(parsed[0], pinned_at("192.168.1.155:11000", None));
         assert_eq!(
             parsed[1],
-            at("192.168.1.9", None),
+            pinned_at("192.168.1.9", None),
             "bare host means the default port"
         );
         assert_eq!(read(&body(&parsed)), parsed, "and back out again unchanged");
@@ -356,8 +401,9 @@ mod tests {
     fn who_answered_where_round_trips_through_the_file() {
         let players = vec![
             at("192.168.1.156:11000", Some("00005e005301")),
-            at("192.168.1.7:11000", None),
+            pinned_at("192.168.1.7:11000", None),
             at("[fe80::1]:11000", Some("aabbccddeeff")),
+            pinned_at("10.99.0.50:11000", Some("001122334455")),
         ];
 
         let text = body(&players);
@@ -366,6 +412,10 @@ mod tests {
             "written the way the player writes its own MAC: {text:?}"
         );
         assert!(text.contains("192.168.1.7:11000\n"));
+        assert!(
+            text.contains("10.99.0.50:11000 00:11:22:33:44:55 pinned\n"),
+            "pinned addresses preserve their pinned marker alongside the MAC: {text:?}"
+        );
         assert_eq!(read(&text), players);
     }
 
@@ -532,5 +582,28 @@ mod tests {
         assert_eq!(players.len(), MAX_REMEMBERED);
         assert!(!listed(&players, oldest), "the front should have gone");
         assert_eq!(players.last().unwrap().id, id("192.168.1.1:11000"));
+    }
+
+    #[test]
+    fn hand_pinned_address_stays_pinned_after_learning_mac() {
+        let mut players = read("10.99.0.50:11000\n192.168.1.5:11000 00:11:22:33:44:55\n");
+        assert!(players[0].pinned);
+        assert!(!players[1].pinned);
+
+        assert!(identify(
+            &mut players,
+            id("10.99.0.50:11000"),
+            Some("aabbccddeeff")
+        ));
+        assert!(players[0].pinned);
+
+        let serialized = body(&players);
+        assert!(serialized.contains("10.99.0.50:11000 aa:bb:cc:dd:ee:ff pinned\n"));
+        assert!(serialized.contains("192.168.1.5:11000 00:11:22:33:44:55\n"));
+        assert_eq!(read(&serialized), players);
+
+        assert!(pin(&mut players, id("192.168.1.5:11000")));
+        assert!(!pin(&mut players, id("192.168.1.5:11000")));
+        assert!(players[1].pinned);
     }
 }

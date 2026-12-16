@@ -66,30 +66,76 @@ pub fn message(html: &str) -> String {
 }
 
 fn visible_block(html: &str, marker: &str) -> Option<String> {
-    for (at, _) in html.match_indices(marker) {
-        let tag_start = html[..at].rfind('<').unwrap_or(at);
-        let after = &html[at + marker.len()..];
-        let Some((tag_tail, rest)) = after.split_once('>') else {
-            continue;
+    let mut search_from = 0;
+    let mut tag_floor = 0;
+    while let Some(rel) = html[search_from..].find(marker) {
+        let at = search_from + rel;
+        let after_marker = at + marker.len();
+        let rel_end = html[after_marker..].find('>')?;
+        let tag_end = after_marker + rel_end;
+        search_from = tag_end + 1;
+
+        let prefix = &html[tag_floor..at];
+        let tag_start = match prefix.rfind(['<', '>']) {
+            Some(idx) if prefix.as_bytes()[idx] == b'<' => tag_floor + idx,
+            _ => at,
         };
-        let open_tag = &html[tag_start..at + marker.len() + tag_tail.len()];
+        tag_floor = tag_end + 1;
+
+        let open_tag = &html[tag_start..tag_end];
         if is_hidden_tag(open_tag) {
             continue;
         }
-        let text = strip_tags(rest.split("</div>").next().unwrap_or_default());
+        let rest = &html[tag_end + 1..];
+        let (body, has_close) = match rest.find("</div>") {
+            Some(close) => (&rest[..close], true),
+            None => (rest, false),
+        };
+        let text = strip_tags(body);
         if !text.is_empty() {
             return Some(text);
         }
+        if !has_close {
+            return None;
+        }
+        search_from = tag_end + 1 + body.len() + "</div>".len();
+        tag_floor = search_from;
     }
     None
 }
 
 fn is_hidden_tag(open_tag: &str) -> bool {
-    let lower = open_tag.to_ascii_lowercase();
-    lower
+    let has_hidden_attr = open_tag
         .split(|c: char| c.is_ascii_whitespace() || c == '<')
-        .any(|token| token == "hidden" || token.starts_with("hidden="))
-        || lower.replace(' ', "").contains("display:none")
+        .any(|token| {
+            token.eq_ignore_ascii_case("hidden")
+                || token
+                    .as_bytes()
+                    .get(..7)
+                    .is_some_and(|head| head.eq_ignore_ascii_case(b"hidden="))
+        });
+    has_hidden_attr || contains_display_none(open_tag)
+}
+
+fn contains_display_none(open_tag: &str) -> bool {
+    const NEEDLE: &[u8] = b"display:none";
+    let mut matched = 0;
+    for &b in open_tag.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b.eq_ignore_ascii_case(&NEEDLE[matched]) {
+            matched += 1;
+            if matched == NEEDLE.len() {
+                return true;
+            }
+        } else if b.eq_ignore_ascii_case(&NEEDLE[0]) {
+            matched = 1;
+        } else {
+            matched = 0;
+        }
+    }
+    false
 }
 
 /// One music service the player can be signed into.
@@ -516,5 +562,25 @@ mod tests {
             <div class="bs-header-text">Login to your TIDAL account.</div>
         "#;
         assert_eq!(message(hidden_before_class), "Login to your TIDAL account.");
+
+        let hidden_by_style = r#"
+            <div class="bs-error" style="DISPLAY : NONE">Styled hidden</div>
+            <div class="bs-header-text">Sign in</div>
+        "#;
+        assert_eq!(message(hidden_by_style), "Sign in");
+    }
+
+    #[test]
+    fn visible_block_stays_linear_on_repeated_unclosed_markers() {
+        let unclosed = r#"<div class="bs-error" "#.repeat(10_000);
+        assert_eq!(message(&unclosed), "");
+
+        let mut single_huge_hidden_tag = String::from("<div ");
+        for _ in 0..5_000 {
+            single_huge_hidden_tag.push_str(r#"class="bs-error" "#);
+        }
+        single_huge_hidden_tag
+            .push_str(r#"style="display: none">Hidden</div><div class="bs-error">Shown</div>"#);
+        assert_eq!(message(&single_huge_hidden_tag), "Shown");
     }
 }

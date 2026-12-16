@@ -717,6 +717,16 @@ struct Browsing {
     /// was lit can: lit before this configuration was asked for, it is from
     /// before.
     configurations: u64,
+    /// The `configurations` generation whose reply last populated `configured`,
+    /// `screens`, and `sources`, so an older reply cannot overwrite a newer one.
+    configured_at: u64,
+    /// The sources screen URI from the last configuration, retained so a
+    /// transient `/ui/Sources` failure can be retried later.
+    sources_uri: Option<String>,
+    /// Monotonic sequence assigned inside `publish_browse` while holding
+    /// `browsing`, used under `sent_items` to drop older snapshots that lose
+    /// the race to publish.
+    browse_seq: u64,
 }
 
 /// Why the Browse pane is standing in for the selected player rather than
@@ -1164,8 +1174,27 @@ struct Crumb {
 /// Cumulative auto-paging ceiling for a single browse screen.
 const MAX_SCREEN_ITEMS: usize = 50_000;
 
+/// Maximum tiles rendered inside a single non-virtualized horizontal shelf or
+/// selector chip strip.
+const MAX_SHELF_ITEMS: usize = 500;
+
 /// Cumulative auto-paging ceiling for a single play queue.
 const MAX_QUEUE_SONGS: usize = 50_000;
+
+fn next_queue_rev() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn cap_screen_items(screen: &mut Screen) {
+    let mut remaining = MAX_SCREEN_ITEMS;
+    for section in &mut screen.sections {
+        if section.items.len() > remaining {
+            section.items.truncate(remaining);
+        }
+        remaining = remaining.saturating_sub(section.items.len());
+    }
+}
 
 impl Browsing {
     /// Note that the trail is no longer what it was.
@@ -1226,7 +1255,7 @@ impl Browsing {
 }
 
 /// How a settings page joins the pane's own trail.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Step {
     /// Start again here: opening Settings, or arriving from a Customize button
     /// on a screen somewhere else. Always the selected player's.
@@ -1239,10 +1268,10 @@ enum Step {
     /// pushed onto another's trail would have its rows written to the wrong
     /// speaker.
     Deeper(DeviceId),
-    /// The same page again. A write can change more than the value written —
-    /// turning tone controls on brings treble and bass to life — so the page is
-    /// re-read rather than assumed.
-    Reload(DeviceId),
+    /// The same page again, carrying the reloaded page's `page_id` so the reply
+    /// updates the matching trail entry rather than clobbering a deeper page
+    /// opened while the reload was in flight.
+    Reload(DeviceId, Option<String>),
 }
 
 /// How a newly fetched screen joins the trail.
@@ -1514,9 +1543,18 @@ struct Entry {
     status: Option<Status>,
     /// When that status arrived, so a position can be extrapolated from it.
     status_at: Option<Instant>,
+    /// Whether this address was explicitly pinned by hand (via the players file
+    /// or Add Player), preserved when its MAC is learned on `/SyncStatus`.
+    pinned: bool,
     /// Fetched on demand, and dropped when the player says the queue was
     /// replaced.
     queue: Option<Queue>,
+    /// Monotonic stamp identifying the current queue instance; unchanged across
+    /// `fetch_more_queue` appends and bumped when `queue` is replaced or cleared.
+    queue_base: u64,
+    /// Monotonic revision bumped whenever `queue` is replaced, appended, or
+    /// cleared.
+    queue_rev: u64,
     /// The player as it describes itself, including who it is grouped with.
     /// Re-read whenever `/Status` reports a new `syncStat`, which is the
     /// player's way of saying its grouping changed.
@@ -1560,7 +1598,7 @@ impl Entry {
     /// not installing an update. See [`Backend::forget`] and
     /// [`Backend::reconsider_selection`].
     fn working(&self) -> bool {
-        self.answered() && self.view.reachable && self.upgrading.is_none()
+        self.answered() && self.view.reachable && !self.upgrade_in_flight()
     }
 
     /// Whether this player can be sent a grouping request: `/AddSlave` and
@@ -1573,7 +1611,7 @@ impl Entry {
     /// answering; refusing it here would be a refusal the card gave no reason
     /// for.
     fn takes_grouping(&self) -> bool {
-        self.view.reachable && self.upgrading.is_none()
+        self.view.reachable && !self.upgrade_in_flight()
     }
 
     /// Whether this address last answered `/SyncStatus` as `identity` — the
@@ -1613,6 +1651,12 @@ struct QueueArt {
     /// again is left out until a build finds it drawn again, so a cover that
     /// cannot be had a second time costs one more request and no more.
     had: std::collections::HashSet<String>,
+    /// Per-row fingerprints last posted to the window's `VecModel<Track>`, used
+    /// to patch changed and appended rows in place rather than rebuilding the
+    /// whole queue model on every page or cover arrival.
+    sent_rows: Vec<u64>,
+    /// Queue instance `(device, queue_base)` that `sent_rows` describes.
+    sent_source: Option<(DeviceId, u64)>,
 }
 
 /// Which of a queue's rows count as drawn: the [`QUEUE_WINDOW`] nearest the
@@ -1835,6 +1879,8 @@ struct Backend {
     /// model with the most rows in it. A screen is republished whenever a
     /// thumbnail lands, on every page of a paged screen, and on every refresh.
     sent_browse: Arc<AtomicU64>,
+    /// Highest `Browsing::browse_seq` already published under `sent_items`.
+    sent_browse_seq: Arc<AtomicU64>,
     /// And the same screen item by item: one fingerprint per drawn thing, in
     /// the order the pane draws them.
     ///
@@ -1910,6 +1956,10 @@ struct Backend {
     /// runs of retries against a player already slow to answer it is the very
     /// load that makes it slow. See [`read_queue_again`].
     queue_reads: Arc<AtomicU64>,
+    /// Monotonic generation for single-flight `fetch_queue_buttons` requests.
+    queue_buttons_gen: Arc<AtomicU64>,
+    /// Abort handle of the currently in-flight `fetch_queue_buttons` task.
+    queue_buttons_task: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     /// Whether a stale-screen refresh is already in flight.
     ///
     /// Staleness is decided by comparing the screen's `refreshOnStatusChange`
@@ -4382,12 +4432,12 @@ async fn run(
         .redirect(reqwest::redirect::Policy::custom({
             let players = players.clone();
             move |attempt| {
-                if attempt.previous().len() >= artwork::MAX_HOPS {
-                    return attempt.stop();
+                if attempt.previous().len() > artwork::MAX_HOPS {
+                    return attempt.error("too many redirects");
                 }
                 match artwork::redirect_allowed(&players, attempt.previous(), attempt.url()) {
                     true => attempt.follow(),
-                    false => attempt.stop(),
+                    false => attempt.error("refusing artwork redirect to disallowed host"),
                 }
             }
         }))
@@ -4454,12 +4504,15 @@ async fn run(
         update_offer: Arc::new(Mutex::new(None)),
         update_waiting: Arc::default(),
         sent_browse: Arc::new(AtomicU64::new(0)),
+        sent_browse_seq: Arc::new(AtomicU64::new(0)),
         sent_items: Arc::default(),
         sent_index: Arc::new(AtomicU64::new(0)),
         sent_era: Arc::new(AtomicU64::new(0)),
         sent_sidebar: Arc::new(AtomicU64::new(0)),
         thumbnails: Arc::new(AtomicU64::new(0)),
         queue_reads: Arc::new(AtomicU64::new(0)),
+        queue_buttons_gen: Arc::new(AtomicU64::new(0)),
+        queue_buttons_task: Arc::default(),
         refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         orders: Arc::new(Mutex::new(order::load())),
         decoded: Arc::new(Mutex::new(decoded::load())),
@@ -4505,7 +4558,7 @@ async fn run(
 
     let (here, elsewhere): (Vec<_>, Vec<_>) = remembered
         .into_iter()
-        .partition(|player| bluos::discovery::is_local(player.id.host));
+        .partition(|player| bluos::discovery::is_local(player.id.host) || player.pinned);
     if !elsewhere.is_empty() {
         tracing::debug!(
             "{} remembered players are on another network",
@@ -4795,6 +4848,7 @@ impl Backend {
             player.get("model"),
             identity,
             Provenance::Settled,
+            false,
         );
 
         // After the entry exists, not before. `Carried` publishes the queue
@@ -4954,7 +5008,10 @@ impl Backend {
             // player claiming the move, which is the evidence the file waits
             // for; see the record of the move below.
             let (occupied, answered) = if let Some(entry) = registry.get_mut(&to) {
+                let rev = next_queue_rev();
                 entry.queue = None;
+                entry.queue_base = rev;
+                entry.queue_rev = rev;
                 (true, entry.answered_as(identity))
             } else {
                 (false, false)
@@ -5354,7 +5411,15 @@ impl Backend {
         // it, for the same reason: a player tracked there later and selected
         // would be drawn as not responding until its Home landed, on the
         // strength of this one's silence.
-        let (stranded, unoffered, unstood) = {
+        let (
+            stranded,
+            unoffered,
+            unstood,
+            left_device,
+            cleared_config,
+            cleared_dialog,
+            cleared_menu,
+        ) = {
             let mut browsing = self.browsing.lock().unwrap();
             let stranded = browsing.pane.belongs_to(id);
             if stranded {
@@ -5371,9 +5436,84 @@ impl Backend {
             let unstood = browsing.standing_in.is_some_and(|(at, _)| at == id);
             if unstood {
                 browsing.standing_in = None;
+                browsing.stood_after = None;
             }
-            (stranded, unoffered, unstood)
+            let left_device = browsing.device == Some(id);
+            if left_device {
+                browsing.device = None;
+                browsing.trail.clear();
+                browsing.derived.clear();
+                browsing.cycling = None;
+                browsing.recovered = None;
+                browsing.moved_on();
+            }
+            let cleared_config = browsing.configured == Some(id);
+            if cleared_config {
+                browsing.configured = None;
+                browsing.screens.clear();
+                browsing.sources = None;
+                browsing.sources_uri = None;
+                browsing.queue_uri = None;
+                browsing.search_uri = None;
+                browsing.queue_menu_uri = None;
+                browsing.now_playing_menu = None;
+            }
+            if browsing
+                .queue_screen
+                .as_ref()
+                .is_some_and(|(at, _)| *at == id)
+            {
+                browsing.queue_screen = None;
+            }
+            let cleared_menu = browsing.queue_menu_owner == Some(id);
+            if cleared_menu {
+                browsing.queue_menu = None;
+                browsing.queue_menu_owner = None;
+            }
+            if browsing.upgrade_asked == Some(id) {
+                browsing.upgrade_asked = None;
+            }
+            if browsing
+                .pending_input
+                .as_ref()
+                .is_some_and(|(at, _)| *at == id)
+            {
+                browsing.pending_input = None;
+            }
+            let cleared_dialog = browsing.dialog.as_ref().is_some_and(|(at, _)| *at == id);
+            if cleared_dialog {
+                browsing.dialog = None;
+            }
+            if browsing.drafts.device == Some(id) {
+                browsing.drafts = Drafts::default();
+            }
+            (
+                stranded,
+                unoffered,
+                unstood,
+                left_device,
+                cleared_config,
+                cleared_dialog,
+                cleared_menu,
+            )
         };
+        if left_device {
+            self.stop_browse_walks();
+        }
+        if cleared_config {
+            self.publish_sidebar();
+        }
+        if cleared_dialog {
+            self.publish_dialog();
+        }
+        if cleared_menu {
+            let ui = self.ui.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui.upgrade() {
+                    ui.set_queue_menu_open(false);
+                }
+            });
+        }
 
         // A move this address was waiting to confirm, from either end. Where
         // it is the address being moved onto, nothing is left there to
@@ -5429,7 +5569,7 @@ impl Backend {
 
         if stranded {
             self.publish_pane();
-        } else if unstood {
+        } else if unstood || left_device {
             // The pane saying the forgotten player is not responding has to
             // be drawn again to stop saying it: nothing that follows does.
             // The player the selection goes to has its Home asked for, and
@@ -5822,8 +5962,19 @@ impl Backend {
     /// The name and model are only hints — from an announcement, or absent
     /// entirely for an address typed in by hand. `/SyncStatus` replaces them
     /// with the truth a moment later.
+    #[cfg(test)]
     fn track(&self, id: DeviceId, http: &reqwest::Client, name: Option<&str>, model: Option<&str>) {
-        self.track_as(id, http, name, model, None, Provenance::Settled);
+        self.track_as(id, http, name, model, None, Provenance::Settled, false);
+    }
+
+    /// Track an address entered by hand in Add Player, marking it pinned so it
+    /// reconnects on startup even when outside local subnets.
+    fn track_pinned(&self, id: DeviceId, http: &reqwest::Client) {
+        self.track_as(id, http, None, None, None, Provenance::Settled, true);
+        let mut known = self.known.lock().unwrap();
+        if known::pin(&mut known, id) {
+            known::save(&known);
+        }
     }
 
     /// Start tracking the players the file remembers, each with the identity
@@ -5841,12 +5992,14 @@ impl Backend {
                 None,
                 player.identity,
                 Provenance::Remembered,
+                player.pinned,
             );
         }
     }
 
     /// The same, with what the player calls itself where that is known — from
     /// an announcement, or from the players file — and which of those it is.
+    #[allow(clippy::too_many_arguments)]
     fn track_as(
         &self,
         id: DeviceId,
@@ -5855,6 +6008,7 @@ impl Backend {
         model: Option<&str>,
         identity: Option<String>,
         provenance: Provenance,
+        pinned: bool,
     ) {
         let client = Client::with_http(id, http.clone());
         let poll: Arc<Poll> = Arc::default();
@@ -5893,6 +6047,9 @@ impl Backend {
                 // players file seeded is replaced by that answer and not by a
                 // broadcast; see [`Provenance`]. Nor does the file fill in an
                 // address that has already answered with no name to give.
+                if pinned {
+                    entry.pinned = true;
+                }
                 if entry.identity.is_none()
                     && (provenance == Provenance::Settled || entry.sync.is_none())
                 {
@@ -5923,7 +6080,10 @@ impl Backend {
                     },
                     status: None,
                     status_at: None,
+                    pinned,
                     queue: None,
+                    queue_base: 0,
+                    queue_rev: 0,
                     sync: None,
                     cover_url: None,
                     card_cover: None,
@@ -7193,28 +7353,39 @@ impl Backend {
         // something else entirely. So the count is the gate and not the
         // answer, and what is behind it is the set of covers these rows are
         // actually waiting on. See [`Backend::queue_art`], taken at the top.
-        let (rows, line, cursor_row, again) = {
+        let snapshot = {
             let guard = self.registry.lock().unwrap();
-            // Borrowed rather than cloned, and a shared default for the player
-            // that has not answered yet.
             let idle = bluos::Status::default();
             match selected
-                .and_then(|id| guard.get(&id))
-                .and_then(|entry| entry.queue.as_ref().map(|queue| (queue, entry)))
+                .and_then(|id| guard.get(&id).map(|entry| (id, entry)))
+                .and_then(|(id, entry)| entry.queue.as_ref().map(|queue| (id, queue, entry)))
             {
-                Some((queue, entry)) => {
+                Some((id, queue, entry)) => {
                     let status = entry.status.as_ref().unwrap_or(&idle);
                     let cursor = queue.cursor(status);
                     // The cursor is where playback would resume; it is only a
                     // now-playing marker if the queue is what is playing.
                     let live = queue.is_live(status);
+                    let playing_from = queue.is_playing_from(status);
 
                     // Which row the player is on, which is not the same number
                     // as the queue position once a window starts anywhere but
-                    // the beginning.
+                    // the beginning. Fast-path O(1) when ids match indices.
                     let cursor_row = cursor
-                        .and_then(|at| queue.songs.iter().position(|song| song.id == at))
-                        .map(|row| row as i32)
+                        .and_then(|at| {
+                            queue
+                                .songs
+                                .get(at as usize)
+                                .filter(|song| song.id == at)
+                                .map(|_| at as i32)
+                                .or_else(|| {
+                                    queue
+                                        .songs
+                                        .iter()
+                                        .position(|song| song.id == at)
+                                        .map(|row| row as i32)
+                                })
+                        })
                         .unwrap_or(-1);
 
                     let shown = queue.songs.len() as u32;
@@ -7228,6 +7399,25 @@ impl Backend {
                     let unchanged = already_sent(&self.sent_queue, {
                         use std::hash::{Hash, Hasher};
                         let mut hash = std::collections::hash_map::DefaultHasher::new();
+                        id.hash(&mut hash);
+                        entry.queue_rev.hash(&mut hash);
+                        queue.id.hash(&mut hash);
+                        queue.length.hash(&mut hash);
+                        queue.songs.len().hash(&mut hash);
+                        // Detects direct in-place test replacements that do not
+                        // go through `read_queue` / `fetch_more_queue`.
+                        (queue.songs.as_ptr() as usize).hash(&mut hash);
+                        for song in [queue.songs.first(), queue.songs.last()]
+                            .into_iter()
+                            .flatten()
+                        {
+                            song.id.hash(&mut hash);
+                            song.title.hash(&mut hash);
+                            song.artist.hash(&mut hash);
+                            song.seconds.hash(&mut hash);
+                            song.quality.hash(&mut hash);
+                            song.image.hash(&mut hash);
+                        }
                         line.hash(&mut hash);
                         cursor_row.hash(&mut hash);
                         live.hash(&mut hash);
@@ -7243,15 +7433,7 @@ impl Backend {
                         // same cursor, carrying the same bitrate, hash alike on
                         // everything above, and only the first lends it to the
                         // row. See [`row_tier`].
-                        queue.is_playing_from(status).hash(&mut hash);
-                        for song in &queue.songs {
-                            song.id.hash(&mut hash);
-                            song.title.hash(&mut hash);
-                            song.artist.hash(&mut hash);
-                            song.seconds.hash(&mut hash);
-                            song.quality.hash(&mut hash);
-                            song.image.hash(&mut hash);
-                        }
+                        playing_from.hash(&mut hash);
                         queue_buttons_fingerprint(&buttons, &mut hash);
                         hash.finish()
                     });
@@ -7261,110 +7443,175 @@ impl Backend {
                         return;
                     }
 
-                    // Read before the rows are, so a cover that decodes while
-                    // they are being built is looked into at the next status
-                    // rather than counted as already seen.
-                    let arrivals = self.artwork.arrivals();
                     // What asking again stands on, read under the guard the
-                    // rows are counted under. See [`Walk::From`].
+                    // rows are snapshotted under. See [`Walk::From`].
                     let run = self.thumbnails.load(Ordering::Relaxed);
-                    let tracks = queue.songs.len();
-                    let near = drawn_rows(cursor_row, tracks);
-                    // Asked again only when the queue itself moved — a track,
-                    // a pause, an edit, a page — and never for a build its own
-                    // covers landing caused: a walk's arrivals would otherwise
-                    // ask for whatever they had pushed out.
-                    let moved = !unchanged;
-                    let client = &entry.client;
-                    let mut wanted: Vec<String> = Vec::new();
-                    let mut had = std::collections::HashSet::new();
-                    let mut lost: Vec<(String, u32)> = Vec::new();
-                    let rows: Vec<TrackData> = queue
-                        .songs
-                        .iter()
-                        .enumerate()
-                        .map(|(at, song)| {
-                            let at_cursor = Some(song.id) == cursor;
-                            // Only what is already decoded. Anything missing
-                            // is being fetched, and lands on a later republish
-                            // — which is what the URL is written down for: it
-                            // is the whole reason this pane has to be rebuilt
-                            // for something the queue document cannot show.
-                            // What is missing that this pane drew last time was
-                            // let go of instead, and is asked for again.
-                            let cover = match song
-                                .image
-                                .as_deref()
-                                .filter(|src| !src.is_empty())
-                                .map(|src| client.image_url(src))
-                            {
-                                Some(url) if near.contains(&at) => {
-                                    let cover = self.artwork.drawn(&url, THUMB_SIZE);
-                                    if cover.is_some() {
-                                        had.insert(url);
-                                    } else {
-                                        if art.had.contains(&url) {
-                                            if moved {
-                                                lost.push((url.clone(), THUMB_SIZE));
-                                            } else {
-                                                had.insert(url.clone());
-                                            }
-                                        }
-                                        wanted.push(url);
-                                    }
-                                    cover
-                                }
-                                Some(url) => {
-                                    let cover = self.artwork.cached(&url, THUMB_SIZE);
-                                    if cover.is_none() {
-                                        wanted.push(url);
-                                    }
-                                    cover
-                                }
-                                None => None,
-                            };
+                    Some((
+                        id,
+                        entry.queue_base,
+                        queue.clone(),
+                        status.clone(),
+                        entry.client.clone(),
+                        cursor,
+                        cursor_row,
+                        live,
+                        line,
+                        unchanged,
+                        run,
+                    ))
+                }
+                None => None,
+            }
+        };
 
+        // Everything below runs without holding `registry.lock()` so status
+        // polls and transport commands for other players never block on
+        // `TrackData` construction or artwork cache lookups.
+        let (patch, whole, line, cursor_row, again) = match snapshot {
+            Some((
+                id,
+                queue_base,
+                queue,
+                status,
+                client,
+                cursor,
+                cursor_row,
+                live,
+                line,
+                unchanged,
+                run,
+            )) => {
+                // Read before the rows are, so a cover that decodes while
+                // they are being built is looked into at the next status
+                // rather than counted as already seen.
+                let arrivals = self.artwork.arrivals();
+                let tracks = queue.songs.len();
+                let near = drawn_rows(cursor_row, tracks);
+                // Asked again only when the queue itself moved — a track,
+                // a pause, an edit, a page — and never for a build its own
+                // covers landing caused: a walk's arrivals would otherwise
+                // ask for whatever they had pushed out.
+                let moved = !unchanged;
+                let can_patch = queue_base != 0
+                    && art.sent_source == Some((id, queue_base))
+                    && art.sent_rows.len() <= tracks;
+                let mut prev_rows = if can_patch {
+                    std::mem::take(&mut art.sent_rows)
+                } else {
+                    Vec::new()
+                };
+                let mut next_rows = Vec::with_capacity(tracks);
+                let mut patch: Vec<(usize, TrackData)> = Vec::new();
+                let mut wanted: Vec<String> = Vec::new();
+                let mut had = std::collections::HashSet::new();
+                let mut lost: Vec<(String, u32)> = Vec::new();
+
+                for (at, song) in queue.songs.iter().enumerate() {
+                    let at_cursor = Some(song.id) == cursor;
+                    // Only what is already decoded. Anything missing
+                    // is being fetched, and lands on a later republish
+                    // — which is what the URL is written down for: it
+                    // is the whole reason this pane has to be rebuilt
+                    // for something the queue document cannot show.
+                    // What is missing that this pane drew last time was
+                    // let go of instead, and is asked for again.
+                    let cover = match song
+                        .image
+                        .as_deref()
+                        .filter(|src| !src.is_empty())
+                        .map(|src| client.image_url(src))
+                    {
+                        Some(url) if near.contains(&at) => {
+                            let cover = self.artwork.drawn(&url, THUMB_SIZE);
+                            if cover.is_some() {
+                                had.insert(url);
+                            } else {
+                                if art.had.contains(&url) {
+                                    if moved {
+                                        lost.push((url.clone(), THUMB_SIZE));
+                                    } else {
+                                        had.insert(url.clone());
+                                    }
+                                }
+                                wanted.push(url);
+                            }
+                            cover
+                        }
+                        Some(url) => {
+                            let cover = self.artwork.cached(&url, THUMB_SIZE);
+                            if cover.is_none() {
+                                wanted.push(url);
+                            }
+                            cover
+                        }
+                        None => None,
+                    };
+
+                    let quality = row_tier(&queue, song, &status);
+                    let row_live = at_cursor && live;
+                    let row_fp = {
+                        use std::hash::{Hash, Hasher};
+                        let mut hash = std::collections::hash_map::DefaultHasher::new();
+                        song.id.hash(&mut hash);
+                        song.title.hash(&mut hash);
+                        song.artist.hash(&mut hash);
+                        song.seconds.hash(&mut hash);
+                        quality.hash(&mut hash);
+                        at_cursor.hash(&mut hash);
+                        row_live.hash(&mut hash);
+                        cover.is_some().hash(&mut hash);
+                        song.image.hash(&mut hash);
+                        hash.finish()
+                    };
+                    next_rows.push(row_fp);
+
+                    if !can_patch || prev_rows.get(at).copied() != Some(row_fp) {
+                        patch.push((
+                            at,
                             TrackData {
                                 id: song.id as i32,
                                 title: song.title.clone().unwrap_or_default(),
                                 artist: song.artist.clone().unwrap_or_default(),
                                 duration: song.duration().unwrap_or_default(),
-                                quality: row_tier(queue, song, status),
+                                quality,
                                 cursor: at_cursor,
-                                live: at_cursor && live,
+                                live: row_live,
                                 cover,
-                            }
-                        })
-                        .collect();
-
-                    wanted.sort_unstable();
-                    wanted.dedup();
-                    lost.sort_unstable();
-                    lost.dedup();
-                    *art = QueueArt {
-                        wanted,
-                        seen: arrivals,
-                        had,
-                    };
-
-                    let again = (!lost.is_empty()).then_some((lost, tracks, run));
-                    (rows, line, cursor_row, again)
-                }
-                None => {
-                    // Nothing drawn is nothing waited on.
-                    *art = QueueArt::default();
-                    let line = "Queue".to_owned();
-                    if already_sent(&self.sent_queue, {
-                        use std::hash::{Hash, Hasher};
-                        let mut hash = std::collections::hash_map::DefaultHasher::new();
-                        line.hash(&mut hash);
-                        queue_buttons_fingerprint(&buttons, &mut hash);
-                        hash.finish()
-                    }) {
-                        return;
+                            },
+                        ));
                     }
-                    (Vec::new(), line, -1, None)
                 }
+                prev_rows.clear();
+
+                wanted.sort_unstable();
+                wanted.dedup();
+                lost.sort_unstable();
+                lost.dedup();
+                *art = QueueArt {
+                    wanted,
+                    seen: arrivals,
+                    had,
+                    sent_rows: next_rows,
+                    sent_source: (queue_base != 0).then_some((id, queue_base)),
+                };
+
+                let again = (!lost.is_empty()).then_some((lost, tracks, run));
+                (patch, !can_patch, line, cursor_row, again)
+            }
+            None => {
+                // Nothing drawn is nothing waited on.
+                *art = QueueArt::default();
+                let line = "Queue".to_owned();
+                if already_sent(&self.sent_queue, {
+                    use std::hash::{Hash, Hasher};
+                    let mut hash = std::collections::hash_map::DefaultHasher::new();
+                    line.hash(&mut hash);
+                    queue_buttons_fingerprint(&buttons, &mut hash);
+                    hash.finish()
+                }) {
+                    return;
+                }
+                (Vec::new(), true, line, -1, None)
             }
         };
 
@@ -7382,25 +7629,37 @@ impl Backend {
         // posted closure touches `queue_art`, so holding it over the call
         // waits on nothing.
         let ui = self.ui.clone();
+        let sent_queue = self.sent_queue.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = ui.upgrade() else { return };
             let icons = Icons::get(&ui);
 
-            let rows: Vec<Track> = rows
-                .into_iter()
-                .map(|row| Track {
-                    id: row.id,
-                    title: row.title.into(),
-                    artist: row.artist.into(),
-                    duration: row.duration.into(),
-                    quality: row.quality.into(),
-                    cursor: row.cursor,
-                    live: row.live,
-                    cover: row.cover.map(slint::Image::from_rgba8).unwrap_or_default(),
-                })
-                .collect();
+            let to_track = |row: TrackData| Track {
+                id: row.id,
+                title: row.title.into(),
+                artist: row.artist.into(),
+                duration: row.duration.into(),
+                quality: row.quality.into(),
+                cursor: row.cursor,
+                live: row.live,
+                cover: row.cover.map(slint::Image::from_rgba8).unwrap_or_default(),
+            };
 
-            ui.set_queue(ModelRc::new(VecModel::from(rows)));
+            if whole {
+                let rows: Vec<Track> = patch.into_iter().map(|(_, row)| to_track(row)).collect();
+                ui.set_queue(ModelRc::new(VecModel::from(rows)));
+            } else if let Some(list) = ui.get_queue().as_any().downcast_ref::<VecModel<Track>>() {
+                for (at, row) in patch {
+                    let row = to_track(row);
+                    if at < list.row_count() {
+                        list.set_row_data(at, row);
+                    } else {
+                        list.push(row);
+                    }
+                }
+            } else {
+                sent_queue.store(0, Ordering::Relaxed);
+            }
             ui.set_queue_line(line.into());
             ui.set_queue_cursor(cursor_row);
             // Split here rather than in the window. Drawing every button in
@@ -8466,13 +8725,15 @@ impl Backend {
         // under a single `browsing` guard so concurrent pane switches or
         // navigations cannot interleave between reading the screen and writing
         // its derived index or era.
-        let (blocks, selector, recent, empty, header, title, can_go_back, search, era, paged) = {
+        let (blocks, selector, recent, empty, header, title, can_go_back, search, era, paged, seq) = {
             let mut browsing = self.browsing.lock().unwrap();
             // Settings and Help have the pane while either is open; publishing
             // here would fight them for the title.
             if !matches!(browsing.pane, Pane::Browse) {
                 return;
             }
+            browsing.browse_seq = browsing.browse_seq.wrapping_add(1);
+            let seq = browsing.browse_seq;
 
             let Some(screen) = browsing.current() else {
                 // No screen. Where that is because the pane is standing in for
@@ -8489,7 +8750,7 @@ impl Backend {
                     });
                 let era = browsing.era;
                 drop(browsing);
-                self.send_browse(
+                if self.send_browse(
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -8499,10 +8760,13 @@ impl Backend {
                     false,
                     None,
                     era,
-                );
-                // And no letters. The bar is built from the screen, so with no
-                // screen it went on offering the last list's, beside nothing.
-                self.send_browse_index();
+                    false,
+                    seq,
+                ) {
+                    // And no letters. The bar is built from the screen, so with no
+                    // screen it went on offering the last list's, beside nothing.
+                    self.send_browse_index();
+                }
                 return;
             };
 
@@ -8598,6 +8862,14 @@ impl Backend {
                             continue;
                         }
                         _ => {}
+                    }
+
+                    // Shelves (`kind == 1`) and selector chip strips (`kind == 2`)
+                    // render inside non-virtualized HorizontalLayouts; cap their
+                    // tile counts while still advancing `index` so later sections'
+                    // item indices stay aligned with `Screen::items()`.
+                    if (kind == 1 || kind == 2) && rows.len() >= MAX_SHELF_ITEMS {
+                        continue;
                     }
 
                     let source = item
@@ -8758,20 +9030,11 @@ impl Backend {
                 search,
                 era,
                 paged,
+                seq,
             )
         };
 
-        // Whether the window is looking at a slice of something longer.
-        // Home and End mean a fetch on one of these and a scroll on a list
-        // held whole, and only the window knows how tall its own pane is.
-        let ui = self.ui.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui.upgrade() {
-                ui.set_browse_paged(paged);
-            }
-        });
-
-        self.send_browse(
+        if !self.send_browse(
             blocks,
             selector,
             recent,
@@ -8781,7 +9044,11 @@ impl Backend {
             can_go_back,
             search,
             era,
-        );
+            paged,
+            seq,
+        ) {
+            return;
+        }
         self.send_browse_index();
 
         // A new screen starts at the top. Replacing a ListView's model does not
@@ -8887,7 +9154,9 @@ impl Backend {
         can_go_back: bool,
         search: Option<String>,
         era: u64,
-    ) {
+        paged: bool,
+        seq: u64,
+    ) -> bool {
         // Everything drawn goes in, and the artwork as whether it has arrived
         // — the same rule the queue's memo follows, for the same reason: a
         // decoded cover is more expensive to compare than the redraw it would
@@ -8899,6 +9168,11 @@ impl Backend {
         // window on the older rows under a memo that says it has the newer,
         // and nothing would ever send them again.
         let mut sent = self.sent_items.lock().unwrap();
+        let latest = self.sent_browse_seq.load(Ordering::Acquire);
+        if seq <= latest {
+            return false;
+        }
+        self.sent_browse_seq.store(seq, Ordering::Release);
         if already_sent(
             &self.sent_browse,
             browse_fingerprint(
@@ -8947,10 +9221,11 @@ impl Backend {
             let ui = self.ui.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(ui) = ui.upgrade() else { return };
+                ui.set_browse_paged(paged);
                 ui.set_browse_title(title.into());
                 ui.set_browse_can_go_back(can_go_back);
             });
-            return;
+            return true;
         }
 
         // Which of the drawn things moved. The memo above only answers whether
@@ -9216,6 +9491,7 @@ impl Backend {
                 Some(glyph) => glyph_image(&icons, glyph),
                 None => icons.get_info(),
             });
+            ui.set_browse_paged(paged);
             ui.set_browse_title(title.into());
             ui.set_browse_can_go_back(can_go_back);
             ui.set_browse_has_search(search.is_some());
@@ -9223,6 +9499,20 @@ impl Backend {
                 ui.set_browse_search_prompt(prompt.into());
             }
         });
+        true
+    }
+
+    /// Start a single-flight `/ui/Queue` fetch for `id`, superseding and
+    /// aborting any previous in-flight queue-button fetch.
+    fn spawn_queue_buttons(&self, id: DeviceId) {
+        let mut slot = self.queue_buttons_task.lock().unwrap();
+        let generation = self.queue_buttons_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(old) = slot.take() {
+            old.abort();
+        }
+        *slot = Some(
+            tokio::spawn(fetch_queue_buttons_for(self.clone(), id, generation)).abort_handle(),
+        );
     }
 
     /// Push the selected player's transport state to the window.
@@ -9824,10 +10114,11 @@ fn user_screens(config: &bluos::Configuration) -> Vec<(String, String)> {
     // after Home for the same reason the official controller puts it there.
     const IN_SIDEBAR: &[&str] = &["home", "presets", "favourites", "search"];
 
+    let mut seen = std::collections::HashSet::with_capacity(IN_SIDEBAR.len());
     config
         .items
         .iter()
-        .filter(|item| IN_SIDEBAR.contains(&item.id.as_str()))
+        .filter(|item| IN_SIDEBAR.contains(&item.id.as_str()) && seen.insert(item.id.as_str()))
         .map(|item| (screen_label(&item.id), item.uri.clone()))
         .collect()
 }
@@ -9929,6 +10220,7 @@ async fn open_screen(backend: Backend, id: DeviceId, uri: String, arrive: Arrive
 
     match client.screen(&uri).await {
         Ok(mut screen) => {
+            cap_screen_items(&mut screen);
             // A list that counts rather than points — a library's Songs, 2062
             // of them — gives a total and no cursor. Work one out here, once,
             // so everything downstream sees a screen that knows where the rest
@@ -10453,14 +10745,17 @@ fn close_form(backend: &Backend, device: DeviceId, opened: u64) -> bool {
 /// Only a page of the form's own player, and only the kind that went back up.
 /// Anything else showing by the time the lock is taken again is not this
 /// reply's to refresh.
-fn close_answered_form(backend: &Backend, device: DeviceId, opened: u64) {
+fn close_answered_form(backend: &Backend, device: DeviceId, opened: u64) -> bool {
     if !close_form(backend, device, opened) {
-        return;
+        return false;
     }
     let again = match &backend.browsing.lock().unwrap().pane {
-        Pane::Settings(owner, trail) if *owner == device => trail
-            .last()
-            .map(|page| Command::OpenSettings(page.page_id.clone(), Step::Reload(device))),
+        Pane::Settings(owner, trail) if *owner == device => trail.last().map(|page| {
+            Command::OpenSettings(
+                page.page_id.clone(),
+                Step::Reload(device, page.page_id.clone()),
+            )
+        }),
         Pane::Web(owner, WebPage::Services(_)) if *owner == device => Some(Command::OpenServices {
             device,
             reload: true,
@@ -10474,6 +10769,7 @@ fn close_answered_form(backend: &Backend, device: DeviceId, opened: u64) {
     if let Some(again) = again {
         let _ = backend.commands.send(again);
     }
+    true
 }
 
 /// Show a form, keeping whatever the page arrived filled in with, and give
@@ -11345,6 +11641,10 @@ async fn read_sync(backend: &Backend, id: DeviceId, client: &Client) -> Option<S
         }
     }
 
+    let pinned = backend
+        .with_entry(id, |entry| entry.pinned)
+        .unwrap_or(false);
+
     // Asked once, here, for the same reason the address is written down here:
     // this is the moment an address is known to be a player. Off on its own
     // task because the check is the slowest request the player answers — the
@@ -11421,6 +11721,9 @@ async fn read_sync(backend: &Backend, id: DeviceId, client: &Client) -> Option<S
             .is_some_and(|reported| known::claim(&mut known, id, reported));
         let added = known::remember(&mut known, id);
         changed |= added;
+        if pinned {
+            changed |= known::pin(&mut known, id);
+        }
         changed |= known::identify(&mut known, id, reported.as_deref());
         if changed {
             // Handed over under the lock that changed it, which is where the
@@ -12652,11 +12955,8 @@ async fn load_card_cover(
     // `mpris:artUrl` picks up the local `file://` URI without ever exporting
     // uncached HTTP(S) URLs to the desktop shell.
     #[cfg(target_os = "linux")]
-    if has_pixels
-        && let Some(bridge) = mpris
-        && let Some(status) = backend.with_entry(id, |e| e.status.clone()).flatten()
-    {
-        bridge.publish(&status).await;
+    if has_pixels && let Some(bridge) = mpris {
+        bridge.publish_current().await;
     }
 }
 
@@ -12856,7 +13156,16 @@ async fn read_queue(backend: &Backend, id: DeviceId) -> bool {
         client.queue_range(0, QUEUE_WINDOW - 1).await
     };
     match read {
-        Ok(queue) => {
+        Ok(mut queue) => {
+            if queue.songs.len() > MAX_QUEUE_SONGS {
+                tracing::warn!(
+                    %id,
+                    tracks = queue.songs.len(),
+                    limit = MAX_QUEUE_SONGS,
+                    "truncating oversized queue response"
+                );
+                queue.songs.truncate(MAX_QUEUE_SONGS);
+            }
             tracing::debug!(
                 %id,
                 tracks = queue.songs.len(),
@@ -12877,10 +13186,13 @@ async fn read_queue(backend: &Backend, id: DeviceId) -> bool {
                     );
                     return false;
                 }
+                let rev = next_queue_rev();
                 entry.queue = Some(queue);
+                entry.queue_base = rev;
+                entry.queue_rev = rev;
             }
             backend.publish_queue();
-            tokio::spawn(fetch_queue_buttons(backend.clone(), id));
+            backend.spawn_queue_buttons(id);
             backend.walk_queue(id, Walk::Whole);
             true
         }
@@ -13134,6 +13446,7 @@ fn derived_index(blocks: &[BlockData]) -> Vec<(String, Vec<i32>)> {
 /// cycle through arbitrary rows.
 fn letters(rows: &[BrowseData]) -> Option<Vec<(String, Vec<i32>)>> {
     let mut index: Vec<(String, Vec<i32>)> = Vec::new();
+    let mut slots: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut last: Option<std::borrow::Cow<'static, str>> = None;
     let mut runs = 0usize;
     let mut repeats = 0usize;
@@ -13147,12 +13460,17 @@ fn letters(rows: &[BrowseData]) -> Option<Vec<(String, Vec<i32>)>> {
         let key = leading_key(&row.title);
         if last.as_deref() != Some(key.as_ref()) {
             runs += 1;
-            match index.iter_mut().find(|(k, _)| k.as_str() == key.as_ref()) {
-                Some((_, stops)) => {
-                    stops.push(at as i32);
+            match slots.get(key.as_ref()).copied() {
+                Some(slot) => {
+                    index[slot].1.push(at as i32);
                     repeats += 1;
                 }
-                None => index.push((key.as_ref().to_owned(), vec![at as i32])),
+                None => {
+                    let owned = key.as_ref().to_owned();
+                    let slot = index.len();
+                    slots.insert(owned.clone(), slot);
+                    index.push((owned, vec![at as i32]));
+                }
             }
             last = Some(key);
         }
@@ -13313,13 +13631,14 @@ async fn jump_to_letter(
     to_end: bool,
 ) {
     let asked = bluos::screen::jump_to(&uri, offset);
-    let page = match client.screen(&asked).await {
+    let mut page = match client.screen(&asked).await {
         Ok(page) => page,
         Err(e) => {
             tracing::debug!("could not jump to {offset}: {e}");
             return;
         }
     };
+    cap_screen_items(&mut page);
 
     if !land_jump(
         &mut backend.browsing.lock().unwrap(),
@@ -13458,7 +13777,9 @@ async fn fetch_more_queue(backend: Backend, id: DeviceId, from: u32, pid: Option
         // The player's own count wins: tracks can be added or removed between
         // one window and the next, and the header reads from this.
         queue.length = more.length;
-        (queue.songs.len(), had, run)
+        let len = queue.songs.len();
+        entry.queue_rev = next_queue_rev();
+        (len, had, run)
     };
 
     tracing::debug!(%id, tracks = grew, "grew the queue");
@@ -13475,7 +13796,13 @@ async fn fetch_more_queue(backend: Backend, id: DeviceId, from: u32, pid: Option
 /// Separate from the rows, which come from `/Playlist`: that endpoint pages and
 /// this one names the actions. Failing is not worth reporting — the queue still
 /// draws, just without its buttons.
+#[cfg(test)]
 async fn fetch_queue_buttons(backend: Backend, id: DeviceId) {
+    let generation = backend.queue_buttons_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    fetch_queue_buttons_for(backend, id, generation).await;
+}
+
+async fn fetch_queue_buttons_for(backend: Backend, id: DeviceId, generation: u64) {
     // Only the selected player's queue is drawn, so only its buttons are
     // worth asking for.
     let Some((selected, selection)) = backend.selection() else {
@@ -13505,9 +13832,11 @@ async fn fetch_queue_buttons(backend: Backend, id: DeviceId) {
         Ok(screen) => {
             {
                 let mut browsing = backend.browsing.lock().unwrap();
-                // Another player chosen while this was on its way: the queue
-                // on screen is that one's now.
-                if !backend.still_selected(selection) {
+                // Another player chosen or a newer queue-buttons fetch started
+                // while this was on its way: drop this stale response.
+                if !backend.still_selected(selection)
+                    || backend.queue_buttons_gen.load(Ordering::Acquire) != generation
+                {
                     return;
                 }
                 browsing.queue_screen = Some((id, screen));
@@ -13554,7 +13883,10 @@ fn take_status(
         None => false,
     };
     if replaced {
+        let rev = next_queue_rev();
         entry.queue = None;
+        entry.queue_base = rev;
+        entry.queue_rev = rev;
     }
     carry_decoded(entry.status.as_ref(), status);
     carry_decoded(heard, status);
@@ -14331,7 +14663,7 @@ async fn run_commands(
                 match text.parse::<DeviceId>() {
                     Ok(id) => {
                         say(&backend.ui, format!("looking for a player at {id}"));
-                        backend.track(id, &http, None, None);
+                        backend.track_pinned(id, &http);
                     }
                     Err(_) => say(&backend.ui, format!("{text:?} is not an address")),
                 }
@@ -14386,12 +14718,48 @@ async fn run_commands(
                         && browsing.configured == Some(id)
                         && !browsing.trail.is_empty()
                     {
+                        let retry_sources = (!recovering && browsing.sources.is_none())
+                            .then(|| browsing.sources_uri.clone())
+                            .flatten();
                         drop(browsing);
                         // Drawn for a press, and not for a recovery, which
                         // nobody is looking for and which would rebuild
                         // whatever pane is up.
                         if !recovering {
                             backend.publish_pane();
+                        }
+                        if let Some(sources_uri) = retry_sources
+                            && let Some(client) = backend.with_entry(id, |e| e.client.clone())
+                        {
+                            let backend = backend.clone();
+                            tokio::spawn(async move {
+                                match client.screen(&sources_uri).await {
+                                    Ok(screen) => {
+                                        let updated = {
+                                            let mut browsing = backend.browsing.lock().unwrap();
+                                            if backend.still_selected(selection)
+                                                && browsing.configured == Some(id)
+                                                && browsing.sources.is_none()
+                                            {
+                                                browsing.sources = Some(screen);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        if updated {
+                                            backend.publish_sidebar();
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            %id,
+                                            uri = %sources_uri,
+                                            "could not read sources: {e}"
+                                        );
+                                    }
+                                }
+                            });
                         }
                         continue;
                     }
@@ -14496,7 +14864,13 @@ async fn run_commands(
                     // so it is read once here rather than every time the sidebar
                     // is redrawn.
                     let sources_uri = config.uri("sources").unwrap_or("/ui/Sources").to_owned();
-                    let sources = client.screen(&sources_uri).await.ok();
+                    let sources = match client.screen(&sources_uri).await {
+                        Ok(screen) => Some(screen),
+                        Err(e) => {
+                            tracing::warn!(%id, uri = %sources_uri, "could not read sources: {e}");
+                            None
+                        }
+                    };
 
                     let (keeping_trail, stood_down, takes_pane) = {
                         let mut browsing = backend.browsing.lock().unwrap();
@@ -14504,6 +14878,26 @@ async fn run_commands(
                         // this is its sidebar and its addresses now, whether or
                         // not its own replies have arrived yet.
                         if !backend.still_selected(selection) {
+                            return;
+                        }
+                        // A newer configuration ask has already settled
+                        // (succeeded or stood in): drop this older reply so it
+                        // cannot overwrite newer config/sources, while still
+                        // letting a user press take the pane from a recovery
+                        // that landed first.
+                        let superseded = browsing.configured_at > asked
+                            || browsing.stood_after.is_some_and(|at| at > asked);
+                        if superseded {
+                            let takes_pane = !recovering
+                                && browsing.device == Some(id)
+                                && !browsing.trail.is_empty()
+                                && browsing.recovered_up(selection);
+                            if takes_pane {
+                                browsing.show(Pane::Browse);
+                                browsing.recovered = None;
+                                drop(browsing);
+                                backend.publish_pane();
+                            }
                             return;
                         }
                         // This player's screens are already the ones showing,
@@ -14516,6 +14910,8 @@ async fn run_commands(
                             browsing.device == Some(id) && !browsing.trail.is_empty();
                         browsing.queue_uri = config.uri("queue").map(str::to_owned);
                         browsing.configured = Some(id);
+                        browsing.configured_at = asked;
+                        browsing.sources_uri = Some(sources_uri);
                         browsing.now_playing_menu =
                             config.uri("nowPlayingContextMenu").map(str::to_owned);
                         browsing.queue_menu_uri =
@@ -14587,7 +14983,7 @@ async fn run_commands(
                     // The queue's buttons are read from the address just
                     // written, and a queue that arrived before it had none to
                     // read them from.
-                    tokio::spawn(fetch_queue_buttons(backend.clone(), id));
+                    backend.spawn_queue_buttons(id);
                     if !keeping_trail {
                         let arrive = if recovering {
                             Arrive::Recovered
@@ -15009,7 +15405,12 @@ async fn run_commands(
                         // control's failed write.
                         Err(e) => {
                             say(&backend.ui, format!("could not change the alarm: {e}"));
-                            backend.redraw_settings();
+                            if matches!(
+                                &backend.browsing.lock().unwrap().pane,
+                                Pane::Alarms(page) if page.device == id
+                            ) {
+                                backend.redraw_settings();
+                            }
                         }
                     }
                 });
@@ -15253,7 +15654,7 @@ async fn run_commands(
                         Ok(list) => {
                             // Saved either way; the page is only put back if
                             // it is still this player's.
-                            let note = {
+                            let (still_showing, note) = {
                                 let mut browsing = backend.browsing.lock().unwrap();
                                 match &mut browsing.pane {
                                     Pane::Alarms(page) if page.device == id => {
@@ -15281,9 +15682,9 @@ async fn run_commands(
                                         // and an editor opened from the list
                                         // this one replaces is holding values
                                         // the save has just overtaken.
-                                        seat_alarms(page, list)
+                                        (true, seat_alarms(page, list))
                                     }
-                                    _ => None,
+                                    _ => (false, None),
                                 }
                             };
                             match left_on {
@@ -15301,7 +15702,9 @@ async fn run_commands(
                             if let Some(note) = note {
                                 say(&backend.ui, note);
                             }
-                            backend.publish_pane();
+                            if still_showing {
+                                backend.publish_pane();
+                            }
                         }
                         Err(e) => say(&backend.ui, format!("could not save the alarm: {e}")),
                     }
@@ -15340,7 +15743,7 @@ async fn run_commands(
                     ticket.wait().await;
                     match client.delete_alarm(alarm).await {
                         Ok(list) => {
-                            let note = {
+                            let (still_showing, note) = {
                                 let mut browsing = backend.browsing.lock().unwrap();
                                 match &mut browsing.pane {
                                     Pane::Alarms(page) if page.device == id => {
@@ -15356,16 +15759,18 @@ async fn run_commands(
                                         // on an alarm that is gone. Saving
                                         // that would make it again; seating
                                         // the list closes it instead.
-                                        seat_alarms(page, list)
+                                        (true, seat_alarms(page, list))
                                     }
-                                    _ => None,
+                                    _ => (false, None),
                                 }
                             };
                             say(&backend.ui, "Alarm deleted");
                             if let Some(note) = note {
                                 say(&backend.ui, note);
                             }
-                            backend.publish_pane();
+                            if still_showing {
+                                backend.publish_pane();
+                            }
                         }
                         Err(e) => say(&backend.ui, format!("could not delete the alarm: {e}")),
                     }
@@ -15461,8 +15866,9 @@ async fn run_commands(
                 // of them do. Said at each of them rather than once at the
                 // top, because the demand is only given up where the page
                 // really is not coming.
+                let is_reload = matches!(step, Step::Reload(..));
                 let give_up = || {
-                    if matches!(step, Step::Reload(_)) {
+                    if is_reload {
                         backend.forget_settings_redraw();
                     }
                 };
@@ -15470,9 +15876,9 @@ async fn run_commands(
                     give_up();
                     continue;
                 };
-                let id = match step {
+                let id = match &step {
                     Step::Root => selected,
-                    Step::Deeper(owner) | Step::Reload(owner) => owner,
+                    Step::Deeper(owner) | Step::Reload(owner, _) => *owner,
                 };
                 let Some(client) = backend.with_entry(id, |e| e.client.clone()) else {
                     give_up();
@@ -15510,13 +15916,23 @@ async fn run_commands(
                                     // restates the top and counts nothing.
                                     browsing.opened_over();
                                 }
-                                (Pane::Settings(owner, trail), Step::Reload(from))
+                                (Pane::Settings(owner, trail), Step::Reload(from, target))
                                     if *owner == from && !trail.is_empty() =>
                                 {
-                                    let top = trail.len() - 1;
-                                    trail[top] = page;
+                                    let Some(pos) =
+                                        trail.iter().rposition(|entry| entry.page_id == target)
+                                    else {
+                                        backend.forget_settings_redraw();
+                                        return;
+                                    };
+                                    let is_top = pos + 1 == trail.len();
+                                    trail[pos] = page;
+                                    if !is_top {
+                                        backend.forget_settings_redraw();
+                                        return;
+                                    }
                                 }
-                                (_, Step::Deeper(_) | Step::Reload(_)) => {
+                                (_, Step::Deeper(_) | Step::Reload(..)) => {
                                     // Nothing left for the page to join, so
                                     // nothing here will publish — and a
                                     // re-read that publishes nothing has to
@@ -15532,7 +15948,7 @@ async fn run_commands(
                                     // Under the browsing guard, which is where
                                     // this arm stands: the demand is two
                                     // atomics and takes no lock of its own.
-                                    if matches!(step, Step::Reload(_)) {
+                                    if is_reload {
                                         backend.forget_settings_redraw();
                                     }
                                     return;
@@ -15564,7 +15980,7 @@ async fn run_commands(
                             // for a page that will never arrive and the pane
                             // stops following the player altogether. See
                             // [`Backend::forget_settings_redraw`].
-                            if matches!(step, Step::Reload(_)) {
+                            if is_reload {
                                 backend.forget_settings_redraw();
                             }
                         }
@@ -15999,7 +16415,7 @@ async fn run_commands(
                                     // player is the only one who knows.
                                     let _ = backend.commands.send(Command::OpenSettings(
                                         page.page_id.clone(),
-                                        Step::Reload(id),
+                                        Step::Reload(id, page.page_id.clone()),
                                     ));
                                 }
                                 Err(e) => {
@@ -16420,8 +16836,9 @@ async fn run_commands(
                                     // Off the form it answered, and only that,
                                     // back to the page it was opened from —
                                     // read again, since the submit changed it.
-                                    close_answered_form(&backend, id, opened);
-                                    backend.publish_pane();
+                                    if close_answered_form(&backend, id, opened) {
+                                        backend.publish_pane();
+                                    }
                                 }
                             }
                         }
@@ -16641,12 +17058,21 @@ async fn run_commands(
                             // player knows.
                             let _ = backend.commands.send(Command::OpenSettings(
                                 page.page_id.clone(),
-                                Step::Reload(id),
+                                Step::Reload(id, page.page_id.clone()),
                             ));
                         }
                         Err(e) => {
                             say(&backend.ui, format!("{}: {e}", setting.label()));
-                            if claims {
+                            if claims
+                                && matches!(
+                                    &backend.browsing.lock().unwrap().pane,
+                                    Pane::Settings(owner, trail)
+                                        if *owner == id
+                                            && trail
+                                                .last()
+                                                .is_some_and(|p| p.page_id == page.page_id)
+                                )
+                            {
                                 backend.redraw_settings();
                             }
                         }
@@ -17977,7 +18403,7 @@ async fn run_commands(
                     .values()
                     // An upgrading player is not paused, for the same reason
                     // it is not played: it is not listening.
-                    .filter(|e| e.upgrading.is_none())
+                    .filter(|e| !e.upgrade_in_flight())
                     .map(|e| e.client.clone())
                     .collect();
 
@@ -18006,7 +18432,7 @@ async fn run_commands(
         // and every control reading it dies. This app has one funnel rather
         // than that structure, so the funnel is where it goes.
         let Some(client) = backend
-            .with_entry(id, |e| e.upgrading.is_none().then(|| e.client.clone()))
+            .with_entry(id, |e| (!e.upgrade_in_flight()).then(|| e.client.clone()))
             .flatten()
         else {
             continue;
@@ -23306,7 +23732,10 @@ mod tests {
                 view: Device::default(),
                 status: None,
                 status_at: None,
+                pinned: false,
                 queue: None,
+                queue_base: 0,
+                queue_rev: 0,
                 sync: None,
                 cover_url: None,
                 card_cover: None,
@@ -23446,12 +23875,15 @@ mod selection_tests {
             update_offer: Arc::new(Mutex::new(None)),
             update_waiting: Arc::default(),
             sent_browse: Arc::new(AtomicU64::new(0)),
+            sent_browse_seq: Arc::new(AtomicU64::new(0)),
             sent_items: Arc::default(),
             sent_index: Arc::new(AtomicU64::new(0)),
             sent_era: Arc::new(AtomicU64::new(0)),
             sent_sidebar: Arc::new(AtomicU64::new(0)),
             thumbnails: Arc::new(AtomicU64::new(0)),
             queue_reads: Arc::new(AtomicU64::new(0)),
+            queue_buttons_gen: Arc::new(AtomicU64::new(0)),
+            queue_buttons_task: Arc::default(),
             refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             orders: Arc::new(Mutex::new(order::Orders::new())),
             decoded: Arc::default(),
@@ -23484,7 +23916,10 @@ mod selection_tests {
                 },
                 status: None,
                 status_at: None,
+                pinned: false,
                 queue: None,
+                queue_base: 0,
+                queue_rev: 0,
                 sync: None,
                 cover_url: None,
                 card_cover: None,
@@ -23516,7 +23951,10 @@ mod selection_tests {
                 },
                 status: None,
                 status_at: None,
+                pinned: false,
                 queue: None,
+                queue_base: 0,
+                queue_rev: 0,
                 sync: None,
                 cover_url: None,
                 card_cover: None,
@@ -23735,7 +24173,10 @@ mod selection_tests {
             view: Device::default(),
             status: None,
             status_at: None,
+            pinned: false,
             queue: None,
+            queue_base: 0,
+            queue_rev: 0,
             sync: None,
             cover_url: None,
             card_cover: None,
@@ -24955,7 +25396,7 @@ mod selection_tests {
         // whoever is selected: the pane is still that player's.
         let _ = backend
             .commands
-            .send(Command::OpenSettings(None, Step::Reload(first.id())));
+            .send(Command::OpenSettings(None, Step::Reload(first.id(), None)));
         until("the page to be read again", || {
             asked(&first, "/Settings") == 2
         })
@@ -27972,7 +28413,10 @@ mod selection_tests {
                 view: Device::default(),
                 status: None,
                 status_at: None,
+                pinned: false,
                 queue: None,
+                queue_base: 0,
+                queue_rev: 0,
                 sync: None,
                 cover_url: None,
                 card_cover: None,
@@ -28379,10 +28823,12 @@ mod selection_tests {
             known::Remembered {
                 id: dead,
                 identity: Some(identity.clone()),
+                pinned: false,
             },
             known::Remembered {
                 id: live.id(),
                 identity: Some(identity.clone()),
+                pinned: false,
             },
         ];
         *backend.known.lock().unwrap() = remembered.clone();
@@ -28469,6 +28915,7 @@ mod selection_tests {
             .map(|player| known::Remembered {
                 id: player.id(),
                 identity: Some(before.clone()),
+                pinned: false,
             })
             .collect();
         *backend.known.lock().unwrap() = remembered.clone();
@@ -28479,10 +28926,12 @@ mod selection_tests {
             known::Remembered {
                 id: here.id(),
                 identity: Some(now.clone()),
+                pinned: false,
             },
             known::Remembered {
                 id: blank.id(),
                 identity: None,
+                pinned: false,
             },
         ];
         until("both addresses to answer for themselves", || {
@@ -28539,12 +28988,14 @@ mod selection_tests {
         let remembered = known::Remembered {
             id: asleep,
             identity: Some(sleeping.clone()),
+            pinned: false,
         };
         *backend.known.lock().unwrap() = vec![
             remembered.clone(),
             known::Remembered {
                 id: speaker.id(),
                 identity: None,
+                pinned: false,
             },
         ];
         backend.track_remembered(vec![remembered], &http);
@@ -28601,6 +29052,7 @@ mod selection_tests {
             vec![known::Remembered {
                 id: speaker.id(),
                 identity: Some(sleeping.clone()),
+                pinned: false,
             }],
             "the address it left goes, and who answers here now is written down"
         );
@@ -28737,10 +29189,12 @@ mod selection_tests {
             known::Remembered {
                 id: dead,
                 identity: Some(identity.clone()),
+                pinned: false,
             },
             known::Remembered {
                 id: live.id(),
                 identity: Some(identity.clone()),
+                pinned: false,
             },
         ];
         let mqa = bluos::Status {
@@ -28883,7 +29337,11 @@ mod selection_tests {
         let chosen = backend.selections.load(Ordering::SeqCst);
         let remembered: Vec<known::Remembered> = [answering, installing]
             .into_iter()
-            .map(|id| known::Remembered { id, identity: None })
+            .map(|id| known::Remembered {
+                id,
+                identity: None,
+                pinned: false,
+            })
             .collect();
         *backend.known.lock().unwrap() = remembered.clone();
         let polls: Vec<Arc<Poll>> = [answering, installing]
@@ -29076,7 +29534,11 @@ mod selection_tests {
         backend.track_remembered(
             [dead, live.id()]
                 .into_iter()
-                .map(|id| known::Remembered { id, identity: None })
+                .map(|id| known::Remembered {
+                    id,
+                    identity: None,
+                    pinned: false,
+                })
                 .collect(),
             &http,
         );
@@ -29246,7 +29708,11 @@ mod selection_tests {
         backend.track_remembered(
             [dead, live.id()]
                 .into_iter()
-                .map(|id| known::Remembered { id, identity: None })
+                .map(|id| known::Remembered {
+                    id,
+                    identity: None,
+                    pinned: false,
+                })
                 .collect(),
             &http,
         );
@@ -29299,7 +29765,11 @@ mod selection_tests {
         backend.track_remembered(
             [first.id(), second.id()]
                 .into_iter()
-                .map(|id| known::Remembered { id, identity: None })
+                .map(|id| known::Remembered {
+                    id,
+                    identity: None,
+                    pinned: false,
+                })
                 .collect(),
             &http,
         );
@@ -29824,6 +30294,7 @@ mod selection_tests {
         *backend.known.lock().unwrap() = vec![known::Remembered {
             id,
             identity: identity_from_mac("00:11:22:33:44:55"),
+            pinned: false,
         }];
         assert!(read_sync_losing_its_row(&backend, id).await.is_some());
         assert!(
@@ -29864,10 +30335,12 @@ mod selection_tests {
             known::Remembered {
                 id: left,
                 identity: identity.clone(),
+                pinned: false,
             },
             known::Remembered {
                 id: zone,
                 identity: identity.clone(),
+                pinned: false,
             },
         ];
 
@@ -29880,10 +30353,12 @@ mod selection_tests {
                 known::Remembered {
                     id: zone,
                     identity: identity.clone(),
+                    pinned: false,
                 },
                 known::Remembered {
                     id: player.id(),
                     identity,
+                    pinned: false,
                 },
             ],
             "the host it left goes, and a second zone on the box answering stays"
@@ -30096,6 +30571,7 @@ mod selection_tests {
             .map(|id| known::Remembered {
                 id,
                 identity: Some(identity.clone()),
+                pinned: false,
             })
             .collect();
         // The answer, read off the player and not yet written in.
@@ -32263,6 +32739,7 @@ mod selection_tests {
             None,
             Some(identity.clone()),
             Provenance::Settled,
+            false,
         );
         backend.moved_here(&identity, id_b);
         backend.track_as(
@@ -32272,6 +32749,7 @@ mod selection_tests {
             None,
             Some(identity.clone()),
             Provenance::Settled,
+            false,
         );
         backend.moved_here(&identity, id_a);
         backend.track_as(
@@ -32281,6 +32759,7 @@ mod selection_tests {
             None,
             Some(identity),
             Provenance::Settled,
+            false,
         );
 
         until("the live poller reads /SyncStatus", || {
