@@ -1026,6 +1026,34 @@ impl Artwork {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Clear all decoded artwork, tints, undecodable markers, and cached files
+    /// on disk ("Reload Artwork"), bumping [`Self::arrivals`] so every UI memo
+    /// refreshes.
+    pub fn clear_all(&self) {
+        {
+            let mut mem = self.decoded.memory.lock().unwrap();
+            mem.entries.clear();
+            mem.bytes = 0;
+        }
+        self.decoded.tints.lock().unwrap().clear();
+        self.undecodable.lock().unwrap().clear();
+        self.decoded
+            .arrivals
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        if let Some(dir) = self.disk.clone() {
+            tokio::task::spawn_blocking(move || {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_file() {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     /// Note that this player's own address serves art that is allowed.
     ///
     /// Called as players are adopted, and bounded here rather than by the

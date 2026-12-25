@@ -19,24 +19,42 @@ The window lists the players it finds and drives them:
 - browse and search every source the player offers, with Home rearrangeable,
   favorites to hand, and recent searches that survive a restart
 - saved playlists: keep the queue as one, play it, and delete it
-- transport, volume, mute and the physical inputs
-- ad-hoc grouping, one player at a time or all of them at once
-- the player's own settings, served from a second port and rendered from the
-  forms the player sends
+- transport, volume (with Fixed Volume, group `tell_slaves`, and optional dB
+  readout), mute, Move Playback, and the physical inputs
+- ad-hoc grouping (one player at a time or batched all-at-once) and persistent
+  **Fixed Groups**: Stereo Pairs, Home Theater / Surround zones (with per-speaker
+  distance & channel trim sliders and pink-noise speaker test), Named
+  Multi-Player groups, Subwoofer+ pairing, and secondary speaker pairing
+- per-player controls drawer: Audio Presets, Chassis Inputs, Bluetooth
+  Headphones management, uninitialized player Setup, and direct Audio Settings
+- the player's own settings, served from port 11001 and rendered natively
+  (including dual-range Volume Limits, file backup download/upload, Default
+  Player, Custom Installation bulk room naming, Autofill, and Reload Artwork)
 - alarms: read, write, schedule, and choose what each one plays
-- whatever the service offers for the track — Love, Ban, Shop — where it
-  offers any
-- presets: the shelf, the screen, playing one, saving a station into one from
-  its own menu or from what is playing, deleting it from the player's, renaming
-  one, and dragging them into a new order
+- podcast interval skip/back (±15 s / ±30 s), Dolby Atmos / Surround & Amazon
+  HD/UHD quality badges, Autofill & Clear Autofill, Now Playing context menu,
+  and whatever track actions the service offers (Love, Ban, Shop)
+- presets: the shelf, the screen, playing one, saving a station from its menu
+  or from what is playing, full editing (name, slot 1–40, optional recall
+  volume, shuffle, source URL, delete), and dragging them into a new order
+- full server-driven UI support including inline input forms (`type="form"`),
+  sort menus, list/grid style toggles, screen expiry, independent album/playlist
+  quick-play buttons, mode indicator bars, and `sovi://` deep-link resolution
 - radio stations typed in by hand, for the ones no directory carries — kept on
   this machine, since the player has nowhere to put them
 - firmware upgrades: an offer on the way in, a confirmation, the install
-  itself, and a strip that follows it stage by stage
-- a keyboard: space plays and pauses, Escape and Backspace go back, Home and
-  End reach the ends of a list, and `/` opens search. Typing a letter jumps a
-  long list to it, as does the alphabet down the side — the player indexes its
-  four long lists, and a list held whole is indexed from its own rows
+  itself, and a strip that follows it stage by stage (including zone slave
+  progress)
+- dual discovery over LSDP (UDP 11430) and Bonjour/mDNS (`_musc`, `_musp`,
+  `_musz`, `_mush`), automatic rescan on network switch or sleep/wake resume,
+  HTTP Basic auth prompting for password-protected players, and optional
+  DSD (`.dsf`/`.dff`) to 88.2 kHz / 24-bit FLAC folder conversion via `ffmpeg`
+- keyboard shortcuts: `Space` (play/pause), `Ctrl/Cmd+Left/Right` (prev/next),
+  `Ctrl/Cmd+Up/Down` (volume), `Ctrl/Cmd+T` (shuffle), `Ctrl/Cmd+R` (repeat),
+  `Ctrl/Cmd+S` / `Ctrl/Cmd+D` (save/clear queue), `Ctrl/Cmd+1..9` (presets 1–9),
+  `Ctrl/Cmd+F` or `/` (search), `Ctrl/Cmd+K/J/L/O` (navigation), `Ctrl/Cmd+/`
+  (shortcuts reference), `Escape` / `Backspace` (back), `Home` / `End`, and
+  letter-jump in long lists
 
 On Linux each player is also exported over MPRIS, so the desktop's own media
 controls work. That is the one feature that is not on all three: MPRIS is
@@ -48,31 +66,25 @@ behind a BluOS account.
 
 ## What is not there yet
 
-Measured against the official controller, in roughly the order a user notices:
+Measured against the official controller:
 
 | Missing | Where it stands |
 | --- | --- |
-| **The fifteen-second nudge** | A podcast's skip and back carry an `interval`. Left out of the track actions beside them: no player here offers one, so their shape has never been seen. |
 | **Renaming a saved playlist** | Saving, listing, playing and deleting all work — the player serves a BluOS Playlists shelf and a context menu with Delete on it. Renaming is not offered by the player at all, in any menu or in `/Services`, so it is not a matter of building it. |
-| **Stereo pairs and surround zones** | Only ad-hoc groups exist. A bonded pair shows as two unrelated players. |
-| **Named group configurations** | "Downstairs" as a one-press recall. There is no route for it: `/Zones`, `/Groups`, `/ZonePresets`, `/SavedGroups` and `/Rooms` all answer 404, and neither `/Services` nor the settings service mentions grouping. Only ad-hoc `/AddSlave` and `/RemoveSlave` exist, and both are used. So this would be the app's own file of player sets rather than anything the player keeps — buildable, but not testable on one speaker. |
 
-None of these is waiting on interface work. Two need a second speaker, one
-needs a service that offers it, and one is not something the player does.
-
-One thing is built but unproven. A zone member that will not answer about its
-own firmware is asked about through the player leading it, using the `&slave=`
-parameter — which was read out of the official controller rather than observed,
-and has never run against a real zone, there being one speaker here to test on.
-It is reached only after a direct request has already failed, so it cannot
-change what works today. `upgrade=all`, which would upgrade a whole room on one
-press, is refused deliberately and stays that way.
+Multi-speaker hardware flows — fixed groups (Stereo Pairs, Home Theater /
+Surround zones, Named Multi-Player groups), Subwoofer+ and secondary speaker
+pairing, per-channel trim sliders, pink-noise test tones, and slave firmware
+checks via `&slave=` — are implemented against BluOS Controller 4.18.1's wire
+format and verified against simulated players in the test suite, though not yet
+exercised on multi-speaker physical hardware. `upgrade=all`, which would
+upgrade a whole room on one press, is refused deliberately and stays that way.
 
 ## Layout
 
 | Crate | Contents |
 | --- | --- |
-| `crates/bluos` | The protocol: LSDP discovery, the control API, the long poll, the status documents. No GUI types, no UI dependencies. Meant to be published on its own. |
+| `crates/bluos` | The protocol: LSDP & Bonjour/mDNS discovery, the control API, Fixed Groups & Zones, the long poll, settings, and server-driven screens. No GUI types, no UI dependencies. Meant to be published on its own. |
 | `crates/bluos-cli` | `bluosctl`, the same crate with a command line on it. The fast way to check something against real hardware. |
 | `crates/azzurro-gui` | Slint front end. Binary is `azzurro`. |
 | `crates/fake-player` | A test double that answers like a player, so the protocol and the window can be driven with no speaker on the network. Not published. |
@@ -105,9 +117,11 @@ last etag, and the player holds the connection open until something changes —
 so the UI is driven by the players rather than by a timer, and nothing is
 missed between polls.
 
-Discovery is a UDP broadcast on port 11430 that every player answers. The same
-socket keeps listening afterwards, because players announce themselves when they
-wake, so one switched on an hour later still appears without a rescan.
+Discovery uses both LSDP (UDP broadcast on port 11430) and Bonjour/mDNS (UDP
+multicast `224.0.0.251:5353` browsing `_musc`, `_musp`, `_musz`, and `_mush`
+TCP services). Both sockets keep listening after startup so players switched on
+later appear without a rescan, and a background network/wake monitor rebinds
+them automatically when interfaces change or the system resumes from sleep.
 
 Neither of those helps a player that was asleep at startup or sits behind
 something that eats broadcast traffic, so addresses that have answered are
@@ -124,12 +138,13 @@ directory: `~/.config/azzurro` on Linux (or under `$XDG_CONFIG_HOME`),
 `~/Library/Application Support/azzurro` on macOS, and `%APPDATA%\azzurro` on
 Windows.
 
-Four more files sit beside it, all plain text and all the app's own: the
+Five more files sit beside it, all plain text and all the app's own: the
 stations typed in by hand, the searches made, the order Home's shelves were
-dragged into, and the tier each player's decoder last named, with the track it
+dragged into, the tier each player's decoder last named (with the track it
 named it for — a player paused on an MQA track does not say MQA again until it
-plays, so a window opened on one has nothing else to go on. The only other
-thing written is
+plays, so a window opened on one has nothing else to go on), and `prefs`
+(Autofill, dB volume readout, startup default player, window size, Play Queue
+visibility, and optional DSD conversion folder). The only other thing written is
 downloaded cover art, cached in
 `~/.cache/azzurro/artwork` on Linux (or under `$XDG_CACHE_HOME`),
 `~/Library/Caches/azzurro/artwork` on macOS, and

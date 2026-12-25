@@ -200,6 +200,8 @@ pub enum Kind {
     Boolean,
     /// One of several named options.
     List,
+    /// Options with icons (rendered as a list selector).
+    IconList,
     /// A number between bounds.
     Range,
     /// Two numbers between bounds, written as `low,high`.
@@ -212,6 +214,12 @@ pub enum Kind {
     Alarms,
     /// The sleep timer.
     Sleep,
+    /// Export / backup download served by the player.
+    Download,
+    /// Import / restore file upload to the player.
+    Upload,
+    /// Local controller setting for marking this player as the startup default.
+    DefaultPlayer,
     /// Something a later firmware added.
     #[default]
     Other,
@@ -222,15 +230,28 @@ impl Kind {
         match class {
             Some("boolean") => Self::Boolean,
             Some("list") => Self::List,
+            Some("iconlist") => Self::IconList,
             Some("range") => Self::Range,
             Some("dual-range") => Self::DualRange,
             Some("button") => Self::Button,
             Some("text") => Self::Text,
             Some("alarms") => Self::Alarms,
             Some("sleep") => Self::Sleep,
+            Some("download") => Self::Download,
+            Some("upload") => Self::Upload,
+            Some("default" | "default-player") => Self::DefaultPlayer,
             _ => Self::Other,
         }
     }
+}
+
+/// Confirmation prompt carried by destructive settings such as `upload`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfirmAction {
+    pub title: Option<String>,
+    pub text: Option<String>,
+    pub positive: Option<String>,
+    pub negative: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -275,6 +296,8 @@ pub struct Setting {
     pub webview: Option<String>,
     /// `(name, value)`: only meaningful while that setting holds that value.
     pub depends_on: Option<(String, String)>,
+    /// Optional confirmation dialog before executing a destructive action.
+    pub confirm_action: Option<ConfirmAction>,
     pub extra: BTreeMap<String, String>,
 }
 
@@ -329,6 +352,26 @@ impl Setting {
     pub fn number(&self) -> Option<f32> {
         self.value.as_deref().and_then(finite_f32)
     }
+
+    /// The current `(low, high)` pair for a `dual-range` setting (`"-65,0"`).
+    pub fn dual_bounds(&self) -> Option<(f32, f32)> {
+        let raw = self.value.as_deref()?;
+        let (a, b) = raw.split_once(',')?;
+        let low = finite_f32(a.trim())?;
+        let high = finite_f32(b.trim())?;
+        Some((low.min(high), low.max(high)))
+    }
+
+    /// Whether this setting can be interacted with right now (neither
+    /// explicitly `disable="true"` nor blocked by `dependsOn`).
+    pub fn is_effectively_available(&self, availability: &AvailabilityIndex<'_>) -> bool {
+        !self.disabled && availability.is_available(self)
+    }
+
+    /// Whether `hideIfDisabled="true"` asks to omit this setting from display.
+    pub fn is_hidden(&self, availability: &AvailabilityIndex<'_>) -> bool {
+        self.hide_if_disabled && !self.is_effectively_available(availability)
+    }
 }
 
 fn finite_f32(raw: &str) -> Option<f32> {
@@ -340,6 +383,7 @@ fn finite_f32(raw: &str) -> Option<f32> {
 pub struct Choice {
     pub name: String,
     pub display_name: Option<String>,
+    pub icon: Option<String>,
 }
 
 impl Choice {
@@ -357,6 +401,8 @@ pub struct Bounds {
     pub step: Option<f32>,
     /// The narrowest a dual range may be.
     pub min_range: Option<f32>,
+    /// The widest a dual range may be.
+    pub max_range: Option<f32>,
     pub units: Option<String>,
 }
 
@@ -506,13 +552,36 @@ fn open(
                             .unwrap_or(0.0),
                         step: a.remove("step").as_deref().and_then(finite_f32),
                         min_range: a.remove("minRange").as_deref().and_then(finite_f32),
+                        max_range: a.remove("maxRange").as_deref().and_then(finite_f32),
                         units: a.remove("units"),
                     });
                 } else if let Some(name) = a.remove("name") {
                     setting.options.push(Choice {
                         name,
                         display_name: a.remove("displayName"),
+                        icon: a.remove("icon"),
                     });
+                }
+            }
+        }
+        "confirmAction" => {
+            if let Some(setting) = setting.as_mut() {
+                setting.confirm_action = Some(ConfirmAction {
+                    title: a.remove("title"),
+                    text: a.remove("text"),
+                    positive: None,
+                    negative: None,
+                });
+            }
+        }
+        "button" => {
+            if let Some(confirm) = setting.as_mut().and_then(|s| s.confirm_action.as_mut()) {
+                let kind = a.remove("type");
+                let label = a.remove("displayName");
+                match kind.as_deref() {
+                    Some("positive") => confirm.positive = label,
+                    Some("negative") => confirm.negative = label,
+                    _ => {}
                 }
             }
         }
@@ -970,5 +1039,43 @@ mod tests {
         assert!(bounds.min.is_finite() && bounds.max.is_finite());
         assert_eq!(bounds.step, None);
         assert_eq!(bounds.min_range, None);
+    }
+
+    #[test]
+    fn parses_new_setting_classes_confirm_action_and_dual_bounds() {
+        let parsed = parse(
+            r#"<settings>
+                <setting id="icon" name="icon" class="iconlist" value="a">
+                    <value name="a" displayName="Alpha" icon="/a.png"/>
+                </setting>
+                <setting id="vol" name="vol" class="dual-range" value="-65,0">
+                    <value min="-90" max="0" minRange="30" maxRange="90" units="dB"/>
+                </setting>
+                <setting id="dl" class="download" url="/backup" displayName="Backup"/>
+                <setting id="ul" class="upload" url="/restore" displayName="Restore">
+                    <confirmAction title="Restore backup?" text="Replaces playlists.">
+                        <button type="negative" displayName="Cancel"/>
+                        <button type="positive" displayName="Restore"/>
+                    </confirmAction>
+                </setting>
+                <setting id="def" class="default-player" displayName="Default Player"/>
+                <setting id="off" class="boolean" disable="true" hideIfDisabled="true"/>
+            </settings>"#,
+            "http://x",
+        )
+        .unwrap();
+        let all = parsed.settings();
+        assert_eq!(all[0].kind, Kind::IconList);
+        assert_eq!(all[0].options[0].icon.as_deref(), Some("/a.png"));
+        assert_eq!(all[1].dual_bounds(), Some((-65.0, 0.0)));
+        assert_eq!(all[1].range.as_ref().unwrap().max_range, Some(90.0));
+        assert_eq!(all[2].kind, Kind::Download);
+        assert_eq!(all[3].kind, Kind::Upload);
+        let c = all[3].confirm_action.as_ref().unwrap();
+        assert_eq!(c.title.as_deref(), Some("Restore backup?"));
+        assert_eq!(c.positive.as_deref(), Some("Restore"));
+        assert_eq!(all[4].kind, Kind::DefaultPlayer);
+        let avail = parsed.availability();
+        assert!(all[5].is_hidden(&avail));
     }
 }

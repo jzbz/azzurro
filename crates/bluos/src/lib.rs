@@ -36,6 +36,7 @@ pub mod discovery;
 pub mod error;
 pub mod forms;
 pub mod lsdp;
+pub mod mdns;
 pub mod playlists;
 pub mod presets;
 pub mod queue;
@@ -45,6 +46,7 @@ pub mod settings;
 pub mod stations;
 pub mod status;
 pub mod upgrade;
+pub mod zones;
 
 /// Shared by the two HTML scrapers; not part of the crate's surface.
 mod html;

@@ -280,7 +280,7 @@ Note that the queue keeps its position while a player is on an input: `pid` and
 | `/Play` | none; `seek=<secs>`; `id=<queue index>`; `url=<stream>` |
 | `/Pause` | none; `toggle=1` for play/pause in one round trip |
 | `/Stop`, `/Skip`, `/Back` | none |
-| `/Volume` | `level=0..100`, or `db=`, or `mute=0|1` |
+| `/Volume` | `level=0..100`, `db=`, `mute=0|1`; optional `tell_slaves=0|1` (`1` adjusts an ad-hoc group together, `0` adjusts one player) |
 | `/Shuffle` | `state=0|1` |
 | `/Repeat` | `state=0|1|2` — **0 is all, 1 is one, 2 is off**, confirmed below |
 | `/Clear` | none; empties the queue. `nextlist=1` drops only the autofill tail |
@@ -288,7 +288,18 @@ Note that the queue keeps its position while a player is on an input: `pid` and
 | `/Delete` | `id=<queue position>` |
 | `/Save` | `name=<playlist name>`; saves the queue as a playlist |
 | `/Preset` | `id=<n>` |
-| `/AddSlave`, `/RemoveSlave` | `slave=<host>&port=<port>`, called on the master |
+| `/SetPreset` | `id=1..40`, `name=`, `url=`, `image=`, optional `volume=0..100`, `shuffle=1`, or `id=<n>&delete=1` to clear a slot |
+| `/AddSlave`, `/RemoveSlave` | ad-hoc (`slave`/`slaves`, `port`/`ports`) and fixed groups (`channelMode`, `group`, `slaves`, `ports`, `slaveChannelMode`, `distance`, `slaveDistance`, `pairSlave=1`); `force=1` on `/RemoveSlave` |
+| `/SlaveVolume` | `slave=<host>&port=<port>` (optional), `db=<val>` — read/set per-channel trim |
+| `/PlayTestSound` | `play=0|1`, `volume=`, `type=pinknoise`, optional `channel=` |
+| `/GetUnpairedSlaves` | lists secondary speakers awaiting pairing (`pairUrl`) |
+| `/MovePlayback` | `id=<target host>&port=<target port>` — moves playback/queue to another player |
+| `/ExternalSource` | `id=<input id>` — switches chassis input |
+| `/Name` | `set=<room name>` — renames the player |
+| `/SetInitialized` | marks an uninitialized player as configured |
+| `/BTDevices` | `etag=`, `timeout=`, `refresh=1`, `connect=<id>`, `disconnect=1`, `unpair=<id>` |
+| `/Reindex` | triggers a local library reindex |
+| `/AddShare`, `/RemoveShare` | port 80 `POST` (`application/x-www-form-urlencoded`): `sharename=`, optional `username=`, `password=` |
 | `/Sleep` | none observed; cycles the sleep timer |
 
 The repeat numbering is worth stating twice, because the order is not the one
@@ -310,6 +321,10 @@ versions, and the difference is not cosmetic. Two request headers do it:
 ```
 x-sovi-schema-version: 35
 x-sovi-ui-schema-version: 7
+x-sovi-tz: <IANA timezone>
+x-sovi-ui-context: <echoed from response>
+x-sovi-ui-session-context: <echoed from response>
+x-sovi-ui-autofill: 1   # sent when Autofill is enabled
 ```
 
 Those are the numbers the official controller sends. Fetching every screen with
@@ -338,19 +353,28 @@ feature for free on firmware where it does work.
 
 ### Grouping and zones
 
-**Shapes transcribed from the official controller's own parser; not exercised
-against hardware**, because only one player has ever been available here.
+**Shapes transcribed from BluOS Controller 4.18.1's parser and request layer;
+not exercised against multi-speaker physical hardware**, because only one
+physical player has been available for live capture.
 
-BluOS has two distinct notions and they are easy to conflate:
+BluOS has two distinct notions built on `/AddSlave` and `/RemoveSlave`:
 
-* **Groups** are ad-hoc multi-room sync. A master leads, slaves follow its
-  transport and content, and each keeps its own volume.
-* **Zones** are a persistent hardware pairing — a stereo pair, or a surround
-  set — described by `zoneMaster`, `zoneSlave`, `channelMode` and `channelName`,
-  and configured rather than assembled on the fly.
+* **Ad-hoc groups** are temporary multi-room sync. A master leads, slaves
+  follow its transport and content, and each keeps its own volume (or moves
+  together via `/Volume?…&tell_slaves=1`).
+* **Fixed groups** are persistent named hardware configurations — **Stereo
+  Pairs** (`channelMode=left|right`, `slaveChannelMode=right|left`), **Home
+  Theater / Surround zones** (`channelMode=front`, `slaveChannelMode=side` or
+  `side_left,side_right`, `distance`/`slaveDistance`), and **Named Multi-Player
+  groups** (`channelMode=default`, `slaveChannelMode=default,...`) — all
+  created by passing `group=<name>` to `/AddSlave` on the master, and dissolved
+  via the `<zoneUngroup>` URL or `/RemoveSlave?slaves=…&ports=…`. Subwoofer+
+  and secondary speaker pairing use `pairSlave=1` (with `slaveChannelMode=subwoofer`
+  or the `pairUrl` returned by `/GetUnpairedSlaves`).
 
-Only groups are implemented. `/SyncStatus` reports them from both sides, and the
-two sides do not look alike:
+Both ad-hoc groups and fixed groups are implemented in `crates/bluos/src/zones.rs`
+and `crates/azzurro-gui/src/zones.rs`. `/SyncStatus` reports grouping from both
+sides, and the two sides do not look alike:
 
 ```xml
 <!-- on the master -->
@@ -752,14 +776,23 @@ free. A client that does not cannot browse at all.**
 The good news is that the vocabulary is small and closed. Counted across every
 screen the test player serves:
 
-* **~25 screen elements** — `screen`, `row`, `item`, `list`, `source`, `input`,
+* **~30 screen elements** — `screen`, `row`, `item`, `list`, `source`, `input`,
   `teaser`, `button`, `search`, `queue`, `footer`, `infoPanel`, `contextMenu`,
-  `selectorMenu`, `menuAction`, `playAction`, `largeThumbnail`,
-  `smallThumbnail`, `nowPlayingMatch`, `refreshOnStatusChange`,
-  `customiseScreen`, `configuration`, `service`, `action`
-* **9 action types** — `browse`, `player-link`, `context-browse`, `deep-link`,
-  `webpage`, `setting`, `settings`, `add`, `reorder`
+  `selectorMenu`, `sortMenu`, `styleSelector`, `expiry`, `modeIndicator`,
+  `header`, `menuAction`, `playAction`, `largeThumbnail`, `smallThumbnail`,
+  `nowPlayingMatch`, `refreshOnStatusChange`, `customiseScreen`,
+  `configuration`, `service`, `action`
+* **12 action types** — `browse`, `player-link`, `context-browse`, `deep-link`,
+  `webpage`, `setting`, `settings`, `add`, `reorder`, `confirmation`, `form`,
+  `app-link`
 * **~20 elements** in the `/Services` menu grammar
+
+Beside LSDP on UDP 11430, players also advertise via Bonjour/mDNS (`224.0.0.251:5353`)
+under `_musc._tcp.local`, `_musp._tcp.local`, `_musz._tcp.local`, and
+`_mush._tcp.local` (implemented in `crates/bluos/src/mdns.rs`). Audio Presets
+(`audioPresetUrl` on `/SyncStatus`) return a `<setting>` element with `<value>`
+choices and accept `POST {"preset":"<name>"}`. Password-protected players
+challenge requests with HTTP `401 Unauthorized` (HTTP Basic auth).
 
 That is a `match`, not an open-ended document renderer, which is why a toolkit
 without runtime widget-tree construction can still render it.

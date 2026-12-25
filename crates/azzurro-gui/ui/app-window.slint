@@ -31,6 +31,8 @@ export struct Device {
     model: string,
     volume: int,
     muted: bool,
+    fixed-volume: bool,
+    db-label: string,
     playing: bool,
     now-playing: string,
     title: string,
@@ -45,6 +47,7 @@ export struct Device {
     role: string,
     in-group: bool,
     groupable: bool,
+    can-move-here: bool,
     // Set for as long as the player is rewriting its own firmware, with the
     // stage and any percentage it reports. Its own field precisely because
     // `role` is not one it can share.
@@ -152,6 +155,9 @@ export struct BrowseRow {
     // looking at, which is not the same as which one is making noise.
     selected: bool,
     has-menu: bool,
+    // Independent quick-play button when a row both browses (opens an album
+    // or playlist) and carries a `<playAction>`.
+    has-play: bool,
     // Whether `cover` is one of our own glyphs rather than a picture: a line
     // icon has to be centered and tinted, not cropped to fill a tile.
     is-glyph: bool,
@@ -254,13 +260,16 @@ export struct SettingItem {
     on: bool,
     value: string,
     number: float,
+    number-max: float,
     minimum: float,
     maximum: float,
     step: float,
+    min-range: float,
     units: string,
     options: [string],
     option-index: int,
     available: bool,
+    has-help: bool,
     // Whether a text field on this row is reported as it is typed rather than
     // only on Enter. True of the fields on one of the player's web forms,
     // which are held on the page until its submit, and false of a settings
@@ -300,6 +309,8 @@ component SettingRow inherits Rectangle {
     callback toggled();
     callback chose(int);
     callback numbered(float);
+    callback dual-numbered(float, float);
+    callback help-clicked();
     callback typed(string);
     // A letter typed into a text row that commits on Enter. The value has not
     // been asked for and must not be acted on; it is reported so that it
@@ -498,6 +509,71 @@ component SettingRow inherits Rectangle {
             }
         }
 
+        if root.item.control == "dual-range": VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            width: 224px;
+
+            HorizontalLayout {
+                spacing: Theme.tight;
+
+                Text {
+                    text: "Min";
+                    font-size: Theme.micro-size;
+                    color: Theme.faint;
+                    width: 24px;
+                    vertical-alignment: center;
+                }
+
+                Slider {
+                    enabled: root.item.available;
+                    minimum: root.item.minimum;
+                    maximum: root.item.maximum;
+                    step: root.item.step > 0 ? root.item.step : 1;
+                    value: root.item.number;
+                    released(v) => {
+                        root.dual-numbered(
+                            v,
+                            Math.min(root.item.maximum, Math.max(root.item.number-max, v + root.item.min-range)),
+                        );
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.tight;
+
+                Text {
+                    text: "Max";
+                    font-size: Theme.micro-size;
+                    color: Theme.faint;
+                    width: 24px;
+                    vertical-alignment: center;
+                }
+
+                Slider {
+                    enabled: root.item.available;
+                    minimum: root.item.minimum;
+                    maximum: root.item.maximum;
+                    step: root.item.step > 0 ? root.item.step : 1;
+                    value: root.item.number-max;
+                    released(v) => {
+                        root.dual-numbered(
+                            Math.max(root.item.minimum, Math.min(root.item.number, v - root.item.min-range)),
+                            v,
+                        );
+                    }
+                }
+            }
+
+            Text {
+                text: root.item.value + root.item.units;
+                font-size: Theme.micro-size;
+                color: Theme.faint;
+                horizontal-alignment: right;
+            }
+        }
+
         if root.item.control == "list": VerticalLayout {
             alignment: center;
             width: 176px;
@@ -638,6 +714,18 @@ component SettingRow inherits Rectangle {
                 tint: Theme.faint;
                 width: 15px;
                 height: 15px;
+            }
+        }
+
+        if root.item.has-help: VerticalLayout {
+            alignment: center;
+
+            IconButton {
+                glyph: Icons.help;
+                label: "Open help";
+                size: 26px;
+                glyph-size: 14px;
+                clicked => { root.help-clicked(); }
             }
         }
     }
@@ -805,6 +893,8 @@ component DeviceCard inherits Rectangle {
     callback volume-changed(int);
     callback toggle-mute();
     callback toggle-group();
+    callback move-playback();
+    callback open-tools();
     callback forget();
 
     // The card names the player and says whether it is the one being
@@ -942,6 +1032,14 @@ component DeviceCard inherits Rectangle {
             // an update: that says not responding too while it reboots, and
             // it is coming back. Declared after the card's own touch area, so
             // the press is this button's and not a choice of the player.
+            if root.device.reachable && !root.device.upgrading: IconButton {
+                glyph: Icons.menu;
+                label: "Player controls";
+                size: 26px;
+                glyph-size: 14px;
+                clicked => { root.open-tools(); }
+            }
+
             if !root.device.reachable && !root.device.upgrading: IconButton {
                 glyph: Icons.clear;
                 label: "Forget this player";
@@ -954,6 +1052,8 @@ component DeviceCard inherits Rectangle {
         Level {
             value: root.device.volume;
             muted: root.device.muted;
+            fixed: root.device.fixed-volume;
+            readout: root.device.db-label;
             // A player that is not answering — upgrading, or simply gone —
             // takes no presses. Faded rather than absent, so the row does not
             // reshuffle itself the moment a speaker drops off.
@@ -983,6 +1083,14 @@ component DeviceCard inherits Rectangle {
             }
 
             Rectangle { horizontal-stretch: 1; }
+
+            if root.device.can-move-here: IconButton {
+                glyph: Icons.forward;
+                label: "Move playback here";
+                size: 26px;
+                glyph-size: 14px;
+                clicked => { root.move-playback(); }
+            }
 
             if root.device.groupable: IconButton {
                 glyph: root.device.in-group ? Icons.ungroup : Icons.group;
@@ -1499,6 +1607,7 @@ component QueueBand inherits HorizontalLayout {
 component BrowseRowView inherits Rectangle {
     in property <BrowseRow> entry;
     callback activate();
+    callback play-clicked();
     callback open-menu(length, length);
 
     // A heading is a row that is not a result, and a row the player marked
@@ -1720,6 +1829,20 @@ component BrowseRowView inherits Rectangle {
                     vertical-alignment: center;
                     horizontal-alignment: center;
                 }
+            }
+        }
+
+        if root.entry.has-play: VerticalLayout {
+            alignment: center;
+
+            IconButton {
+                glyph: Icons.play;
+                label: "Play " + root.entry.title;
+                size: 30px;
+                glyph-size: 14px;
+                opacity: touch.has-hover ? 1.0 : 0.65;
+                animate opacity { duration: Theme.quick; }
+                clicked => { root.play-clicked(); }
             }
         }
 
@@ -2240,6 +2363,7 @@ component BrowseItemView inherits VerticalLayout {
     // way the queue's does.
     in property <int> at;
     callback activate(int);
+    callback play-clicked(int);
     callback open-menu(int, length, length);
     callback section-action(int);
 
@@ -2249,6 +2373,7 @@ component BrowseItemView inherits VerticalLayout {
         entry: root.item.row;
         accessible-item-index: root.at;
         activate => { root.activate(root.item.row.index); }
+        play-clicked => { root.play-clicked(root.item.row.index); }
         open-menu(y, right) => { root.open-menu(root.item.row.index, y, right); }
     }
 
@@ -2521,6 +2646,8 @@ export component AppWindow inherits Window {
     in property <string> browse-header-subtitle: "";
     in property <string> browse-header-detail: "";
     in property <[ActionButton]> browse-header-buttons;
+    // Screen-level menu actions, styleSelector toggle, and overflow sort pills.
+    in property <[ActionButton]> browse-screen-actions;
     // A screen that is about one music service at a time — Favorites and
     // Search both are — names the others so you can switch.
     in property <[BrowseRow]> browse-selector;
@@ -2556,6 +2683,14 @@ export component AppWindow inherits Window {
     in property <string> position-text;
     in property <string> duration-text;
     in property <bool> seekable: false;
+    in property <bool> can-go-back: true;
+    in property <bool> can-skip: true;
+    in property <int> back-interval: 0;
+    in property <int> skip-interval: 0;
+    in property <bool> queue-has-autofill: false;
+    in property <string> queue-title: "Play Queue";
+    in property <string> mode-indicator-text: "";
+    in property <string> mode-indicator-button: "";
     in property <bool> shuffle: false;
     // 0 all, 1 one, 2 off — BluOS's numbering, not a guess.
     in property <int> repeat: 2;
@@ -2675,14 +2810,20 @@ export component AppWindow inherits Window {
     callback skip(string);
     callback back(string);
     callback set-volume(string, int);
+    callback set-group-volume(string, int);
     callback toggle-mute(string);
+    callback toggle-group-mute(string);
+    callback move-playback(string);
+    callback open-player-tools(string);
     callback select(string);
     callback toggle-group(string);
     // Stop tracking a player that is not responding, and stop remembering it.
     callback forget-player(string);
     callback play-track(string, int);
     callback browse-activate(int);
+    callback browse-play(int);
     callback browse-menu(int);
+    callback browse-screen-action(int);
     callback browse-back();
     callback browse-home();
     callback browse-search(string);
@@ -2743,6 +2884,9 @@ export component AppWindow inherits Window {
     in property <image> cover-blur;
     in-out property <bool> queue-shown: true;
     callback now-playing-info();
+    callback now-playing-menu();
+    callback clear-autofill();
+    callback mode-indicator-press();
     // Rearranging a screen's sections. The titles only — the ids they map to
     // stay in the backend, because nothing here needs to name them.
     in property <bool> customising;
@@ -2752,6 +2896,7 @@ export component AppWindow inherits Window {
     callback customise-save();
     callback group-all();
     callback pause-all();
+    callback open-zones();
     callback queue-reorder(int, int);
     callback queue-remove(int);
     callback queue-save(string);
@@ -2830,6 +2975,8 @@ export component AppWindow inherits Window {
     callback setting-toggle(int);
     callback setting-choose(int, int);
     callback setting-number(int, float);
+    callback setting-dual-number(int, float, float);
+    callback setting-help(int);
     callback setting-text(int, string);
     // What is in a settings text row that has not been sent. Nothing is
     // written for it; it is kept so that a row rebuilt under the caret comes
@@ -2853,7 +3000,13 @@ export component AppWindow inherits Window {
     // window watches has moved.
     in property <int> models-replaced;
     callback open-help();
+    callback open-shortcuts();
     callback open-stations();
+    callback volume-step(string, int);
+    callback load-preset(string, int);
+    callback queue-shown-changed(bool);
+    callback shortcut-save-queue();
+    callback shortcut-clear-queue();
     // The stations typed in by hand. `in-stations` is the pane's own "I am
     // showing" flag, answered by publish_pane like every other one.
     in property <bool> in-stations: false;
@@ -3204,12 +3357,68 @@ export component AppWindow inherits Window {
                         root.back(root.current.id);
                         return EventResult.accept;
                     }
+                    if (root.controllable && !root.current.fixed-volume && event.text == Key.UpArrow) {
+                        root.volume-step(root.current.id, 5);
+                        return EventResult.accept;
+                    }
+                    if (root.controllable && !root.current.fixed-volume && event.text == Key.DownArrow) {
+                        root.volume-step(root.current.id, -5);
+                        return EventResult.accept;
+                    }
                     // Ctrl-F, for the hands that expect it. Some platforms send
                     // the letter and some the control character it stands for.
                     if (event.text == "f" || event.text == "F"
                         || event.text == "\u{6}") {
                         self.reach-search();
                         return EventResult.accept;
+                    }
+                    if (root.controllable && (event.text == "t" || event.text == "T" || event.text == "\u{14}")) {
+                        root.toggle-shuffle(root.current.id);
+                        return EventResult.accept;
+                    }
+                    if (root.controllable && (event.text == "r" || event.text == "R" || event.text == "\u{12}")) {
+                        root.cycle-repeat(root.current.id);
+                        return EventResult.accept;
+                    }
+                    if (root.controllable && (event.text == "s" || event.text == "S" || event.text == "\u{13}")) {
+                        root.shortcut-save-queue();
+                        return EventResult.accept;
+                    }
+                    if (root.controllable && (event.text == "d" || event.text == "D" || event.text == "\u{4}")) {
+                        root.shortcut-clear-queue();
+                        return EventResult.accept;
+                    }
+                    if (event.text == "/" || event.text == "?" || event.text == "\u{1f}") {
+                        root.open-shortcuts();
+                        return EventResult.accept;
+                    }
+                    if (event.text == "k" || event.text == "K" || event.text == "\u{b}") {
+                        root.browse-home();
+                        return EventResult.accept;
+                    }
+                    if (event.text == "j" || event.text == "J" || event.text == "\u{a}") {
+                        root.queue-shown = !root.queue-shown;
+                        root.queue-shown-changed(root.queue-shown);
+                        return EventResult.accept;
+                    }
+                    if (event.text == "l" || event.text == "L" || event.text == "\u{c}") {
+                        root.toggle-now-playing();
+                        return EventResult.accept;
+                    }
+                    if (event.text == "o" || event.text == "O" || event.text == "\u{f}") {
+                        root.open-settings();
+                        return EventResult.accept;
+                    }
+                    if (root.controllable) {
+                        if (event.text == "1") { root.load-preset(root.current.id, 1); return EventResult.accept; }
+                        if (event.text == "2") { root.load-preset(root.current.id, 2); return EventResult.accept; }
+                        if (event.text == "3") { root.load-preset(root.current.id, 3); return EventResult.accept; }
+                        if (event.text == "4") { root.load-preset(root.current.id, 4); return EventResult.accept; }
+                        if (event.text == "5") { root.load-preset(root.current.id, 5); return EventResult.accept; }
+                        if (event.text == "6") { root.load-preset(root.current.id, 6); return EventResult.accept; }
+                        if (event.text == "7") { root.load-preset(root.current.id, 7); return EventResult.accept; }
+                        if (event.text == "8") { root.load-preset(root.current.id, 8); return EventResult.accept; }
+                        if (event.text == "9") { root.load-preset(root.current.id, 9); return EventResult.accept; }
                     }
                     return EventResult.reject;
                 }
@@ -3685,6 +3894,17 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+
+                        if root.browse-pane && root.browse-screen-actions.length > 0: HorizontalLayout {
+                            alignment: center;
+                            spacing: Theme.tight;
+
+                            for act[i] in root.browse-screen-actions: PillButton {
+                                label: act.label;
+                                glyph: act.glyph;
+                                clicked => { root.browse-screen-action(act.index); }
+                            }
+                        }
                     }
 
                     // Settings and Help take the pane whole. Leaving the last
@@ -4050,6 +4270,48 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    if root.browse-pane && root.mode-indicator-text != "": Rectangle {
+                        height: 36px;
+                        border-radius: Theme.radius-small;
+                        background: Theme.selected;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+
+                        HorizontalLayout {
+                            padding-left: Theme.pad;
+                            padding-right: Theme.gap;
+                            spacing: Theme.gap;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Icon {
+                                    glyph: Icons.enqueue;
+                                    tint: Theme.accent;
+                                    width: 15px;
+                                    height: 15px;
+                                }
+                            }
+
+                            Text {
+                                text: root.mode-indicator-text;
+                                font-size: Theme.small-size;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+
+                            if root.mode-indicator-button != "": VerticalLayout {
+                                alignment: center;
+                                PillButton {
+                                    label: root.mode-indicator-button;
+                                    clicked => { root.mode-indicator-press(); }
+                                }
+                            }
+                        }
+                    }
+
                     // Not while the empty state is showing: an empty list
                     // still stretches, and it took the room the message should
                     // have been centered in — which left it sitting near the
@@ -4241,6 +4503,7 @@ export component AppWindow inherits Window {
                                 item: item;
                                 at: i;
                                 activate(i) => { root.browse-activate(i); }
+                                play-clicked(i) => { root.browse-play(i); }
                                 open-menu(i, y, right) => {
                                     root.queue-menu-y = y;
                                     root.queue-menu-right = right;
@@ -4707,6 +4970,8 @@ export component AppWindow inherits Window {
                             toggled => { root.setting-toggle(item.index); }
                             chose(i) => { root.setting-choose(item.index, i); }
                             numbered(v) => { root.setting-number(item.index, v); }
+                            dual-numbered(lo, hi) => { root.setting-dual-number(item.index, lo, hi); }
+                            help-clicked => { root.setting-help(item.index); }
                             typed(t) => { root.setting-text(item.index, t); }
                             drafted(t) => { root.setting-drafted(item.index, t); }
                             caret => { root.settings-typing = true; }
@@ -4995,6 +5260,16 @@ export component AppWindow inherits Window {
                                     color: Theme.faint;
                                     overflow: elide;
                                 }
+                            }
+
+                            IconButton {
+                                glyph: Icons.menu;
+                                label: "More options for what is playing";
+                                framed: true;
+                                size: 30px;
+                                glyph-size: 14px;
+                                enabled: root.has-selection && root.current.reachable;
+                                clicked => { root.now-playing-menu(); }
                             }
 
                             IconButton {
@@ -5682,6 +5957,7 @@ export component AppWindow inherits Window {
                     // is waiting on a name.
                     property <int> asking: -1;
                     property <int> naming: -1;
+                    property <int> jump-seq: 0;
                     // Reset queue-local confirmations, edit mode, naming state,
                     // and any active drag when the selected player changes so a
                     // confirmation opened for one room cannot fire on another.
@@ -5760,15 +6036,27 @@ export component AppWindow inherits Window {
 
                     HorizontalLayout {
                         padding-left: Theme.gap;
+                        spacing: Theme.tight;
 
                         Text {
-                            text: "Play Queue";
+                            text: root.queue-title;
                             font-size: Theme.title-size;
                             font-weight: 600;
                             color: Theme.text;
+                            overflow: elide;
                         }
 
                         Rectangle { horizontal-stretch: 1; }
+
+                        if root.queue-cursor >= 0 && root.queue.length > 0: IconButton {
+                            glyph: Icons.sounding;
+                            label: "Jump to current track";
+                            size: 24px;
+                            glyph-size: 13px;
+                            clicked => {
+                                pane.jump-seq += 1;
+                            }
+                        }
 
                         Text {
                             text: root.queue-line;
@@ -5799,6 +6087,16 @@ export component AppWindow inherits Window {
                     }
 
                     if root.queue.length > 0: queue-list := ListView {
+                        property <int> jump-trigger: pane.jump-seq;
+                        changed jump-trigger => {
+                            self.content-y = -max(
+                                0px,
+                                min(
+                                    max(0px, pane.slot-y(root.queue-cursor) - pane.band-height),
+                                    max(0px, self.content-height - self.height),
+                                ),
+                            );
+                        }
                         // The size of the set belongs on the container, not on
                         // the rows: AccessKit reads it from the list and hands
                         // it down, which is why a count set on the row landed
@@ -6123,6 +6421,18 @@ export component AppWindow inherits Window {
                             clicked => { pane.press(button, root.queue-buttons.length + b); }
                         }
                     }
+
+                    if !pane.editing && pane.asking < 0 && pane.naming < 0
+                        && root.queue-has-autofill: HorizontalLayout {
+                        alignment: center;
+                        padding-top: Theme.tight;
+
+                        PillButton {
+                            label: "Clear Autofill";
+                            glyph: Icons.clear;
+                            clicked => { root.clear-autofill(); }
+                        }
+                    }
                 }
             }
             }
@@ -6319,11 +6629,25 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 alignment: center;
 
-                                IconButton {
-                                    glyph: Icons.previous;
-                                    label: "Previous track";
-                                    enabled: root.has-selection && root.current.reachable;
-                                    clicked => { root.back(root.current.id); }
+                                HorizontalLayout {
+                                    spacing: 1px;
+
+                                    if root.back-interval > 0: Text {
+                                        text: "-" + root.back-interval;
+                                        font-size: Theme.micro-size;
+                                        font-weight: 600;
+                                        color: root.can-go-back ? Theme.dim : Theme.faint;
+                                        vertical-alignment: center;
+                                    }
+
+                                    IconButton {
+                                        glyph: Icons.previous;
+                                        label: root.back-interval > 0
+                                            ? "Back " + root.back-interval + " seconds"
+                                            : "Previous track";
+                                        enabled: root.has-selection && root.current.reachable && root.can-go-back;
+                                        clicked => { root.back(root.current.id); }
+                                    }
                                 }
                             }
 
@@ -6340,11 +6664,25 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 alignment: center;
 
-                                IconButton {
-                                    glyph: Icons.next;
-                                    label: "Next track";
-                                    enabled: root.has-selection && root.current.reachable;
-                                    clicked => { root.skip(root.current.id); }
+                                HorizontalLayout {
+                                    spacing: 1px;
+
+                                    IconButton {
+                                        glyph: Icons.next;
+                                        label: root.skip-interval > 0
+                                            ? "Forward " + root.skip-interval + " seconds"
+                                            : "Next track";
+                                        enabled: root.has-selection && root.current.reachable && root.can-skip;
+                                        clicked => { root.skip(root.current.id); }
+                                    }
+
+                                    if root.skip-interval > 0: Text {
+                                        text: "+" + root.skip-interval;
+                                        font-size: Theme.micro-size;
+                                        font-weight: 600;
+                                        color: root.can-skip ? Theme.dim : Theme.faint;
+                                        vertical-alignment: center;
+                                    }
                                 }
                             }
 
@@ -6582,6 +6920,17 @@ export component AppWindow inherits Window {
                                                 }
 
                                                 IconButton {
+                                                    glyph: Icons.grouped;
+                                                    label: "Fixed groups and pairing";
+                                                    size: 26px;
+                                                    glyph-size: 13px;
+                                                    clicked => {
+                                                        root.open-zones();
+                                                        players.close();
+                                                    }
+                                                }
+
+                                                IconButton {
                                                     glyph: Icons.rescan;
                                                     label: "Look for players again";
                                                     size: 26px;
@@ -6611,6 +6960,14 @@ export component AppWindow inherits Window {
                                                     volume-changed(v) => { root.set-volume(device.id, v); }
                                                     toggle-mute => { root.toggle-mute(device.id); }
                                                     toggle-group => { root.toggle-group(device.id); }
+                                                    move-playback => {
+                                                        root.move-playback(device.id);
+                                                        players.close();
+                                                    }
+                                                    open-tools => {
+                                                        root.open-player-tools(device.id);
+                                                        players.close();
+                                                    }
                                                     // The list stays open: the
                                                     // row goes, and the rest of
                                                     // it is what is left to
@@ -6668,14 +7025,16 @@ export component AppWindow inherits Window {
 
                         loudness := VerticalLayout {
                             alignment: center;
-                            width: 208px;
+                            width: 218px;
 
                             Level {
                                 value: root.current.volume;
                                 muted: root.current.muted;
+                                fixed: root.current.fixed-volume;
+                                readout: root.current.db-label;
                                 enabled: root.current.reachable;
-                                changed(v) => { root.set-volume(root.current.id, v); }
-                                toggle-mute => { root.toggle-mute(root.current.id); }
+                                changed(v) => { root.set-group-volume(root.current.id, v); }
+                                toggle-mute => { root.toggle-group-mute(root.current.id); }
                             }
                         }
 
@@ -6717,6 +7076,7 @@ export component AppWindow inherits Window {
                                         root.queue-naming = false;
                                     }
                                     root.queue-shown = !root.queue-shown;
+                                    root.queue-shown-changed(root.queue-shown);
                                 }
                             }
                         }

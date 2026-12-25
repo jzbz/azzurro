@@ -34,6 +34,22 @@ where
     Ok(raw.and_then(|raw| raw.trim().parse().ok()))
 }
 
+/// A boolean attribute/element that may arrive as `true`/`false`, `1`/`0`, or
+/// blank (which parses as `None` rather than failing the whole document).
+pub(crate) fn lenient_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    Ok(
+        raw.and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        }),
+    )
+}
+
 /// `/SyncStatus` — the player itself, and its grouping.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SyncStatus {
@@ -55,8 +71,7 @@ pub struct SyncStatus {
     pub model_name: Option<String>,
     #[serde(rename = "@brand")]
     pub brand: Option<String>,
-    /// Broad kind: `streamer-amplifier`, `speaker`, and so on. Worth showing,
-    /// and worth using to pick an icon when the artwork below is unreachable.
+    /// Broad kind: `streamer-amplifier`, `speaker`, `subwoofer`, `hub`, etc.
     #[serde(rename = "@class")]
     pub class: Option<String>,
     /// Player artwork, as a path on the player itself.
@@ -71,10 +86,64 @@ pub struct SyncStatus {
     pub volume: Option<i32>,
     #[serde(rename = "@db", default, deserialize_with = "lenient")]
     pub db: Option<f32>,
+    #[serde(rename = "@mute", default, deserialize_with = "lenient")]
+    pub mute: Option<u8>,
+    #[serde(rename = "@fixedVolume", default, deserialize_with = "lenient_bool")]
+    pub fixed_volume: Option<bool>,
     #[serde(rename = "@schemaVersion", default, deserialize_with = "lenient")]
     pub schema_version: Option<u32>,
-    #[serde(rename = "@initialized")]
+    #[serde(rename = "@initialized", default, deserialize_with = "lenient_bool")]
     pub initialized: Option<bool>,
+
+    /// Ad-hoc multi-room group name (e.g. `"Living Room + Kitchen"`).
+    #[serde(rename = "@group")]
+    pub group_name: Option<String>,
+    /// Fixed-group (zone) name on the fixed-group master (e.g. `"Cinema"`).
+    #[serde(rename = "@zone")]
+    pub zone: Option<String>,
+    /// True on a fixed-group master.
+    #[serde(rename = "@zoneMaster", default, deserialize_with = "lenient_bool")]
+    pub zone_master: Option<bool>,
+    /// True on modern firmware (3.16+) that edits fixed groups via `/Settings?id=zone`.
+    #[serde(rename = "@zoneController", default, deserialize_with = "lenient_bool")]
+    pub zone_controller: Option<bool>,
+    /// Endpoint path to dissolve this fixed group (when provided by firmware).
+    #[serde(rename = "@zoneUngroup")]
+    pub zone_ungroup: Option<String>,
+    /// Attribute on a fixed-group slave (pre-3.16 and modern firmware).
+    #[serde(rename = "@zoneSlave")]
+    pub zone_slave_attr: Option<String>,
+    /// True when this player is a managed fixed-group slave.
+    #[serde(
+        rename = "@managedZoneSlave",
+        default,
+        deserialize_with = "lenient_bool"
+    )]
+    pub managed_zone_slave: Option<bool>,
+    /// Channel role in a fixed group: `left`, `right`, `front`, `side`, `side_left`, `side_right`, `default`.
+    #[serde(rename = "@channelMode")]
+    pub channel_mode: Option<String>,
+    /// Human-readable channel name reported by the player.
+    #[serde(rename = "@channelName")]
+    pub channel_name: Option<String>,
+    /// Listener distance in meters for surround zones.
+    #[serde(rename = "@distance", default, deserialize_with = "lenient")]
+    pub distance: Option<f32>,
+    /// True when a subwoofer is paired with this player.
+    #[serde(rename = "@hasSubwoofer", default, deserialize_with = "lenient_bool")]
+    pub has_subwoofer: Option<bool>,
+    /// True on secondary factory-paired units that cannot be selected independently.
+    #[serde(rename = "@pairSlaveOnly", default, deserialize_with = "lenient_bool")]
+    pub pair_slave_only: Option<bool>,
+    /// True while this player is waiting to pair with a secondary unit.
+    #[serde(rename = "@waitingToPair", default, deserialize_with = "lenient_bool")]
+    pub waiting_to_pair: Option<bool>,
+    #[serde(
+        rename = "@waitingToPairDuration",
+        default,
+        deserialize_with = "lenient"
+    )]
+    pub waiting_to_pair_duration: Option<u32>,
 
     /// Present when this player is a slave in a group: the master's address.
     ///
@@ -85,15 +154,315 @@ pub struct SyncStatus {
     /// Present when this player is a group master: one entry per slave.
     #[serde(default, rename = "slave")]
     pub slaves: Vec<Slave>,
+    /// Present on modern fixed-group masters: bonded zone members.
+    #[serde(default, rename = "zoneSlave")]
+    pub zone_slaves: Vec<ZoneSlave>,
 
     #[serde(rename = "zoneOptions")]
     pub zone_options: Option<ZoneOptions>,
+    /// Presence means this player can pair wirelessly with a Subwoofer+.
+    #[serde(rename = "pairWithSub")]
+    pub pair_with_sub: Option<Present>,
+    /// Presence means this player supports Bluetooth audio output (headphones).
+    #[serde(rename = "bluetoothOutput")]
+    pub bluetooth_output: Option<BluetoothOutput>,
+    /// URL to the quick audio preset / listening mode setting.
+    #[serde(rename = "audioPresetUrl")]
+    pub audio_preset_url: Option<UrlAttr>,
+    /// Legacy soundbar audio preset URL fallback.
+    #[serde(rename = "soundbar_settings")]
+    pub soundbar_settings: Option<UrlAttr>,
+    /// External chassis inputs (e.g. NAD / DALI Sound Hub).
+    #[serde(rename = "externalSource")]
+    pub external_source: Option<ExternalSource>,
+    /// L/R channel swap endpoint and test sound URL for paired speakers.
+    #[serde(rename = "lrSwap")]
+    pub lr_swap: Option<LrSwap>,
+    /// Per-channel dB trim on pre-3.16 fixed-group slaves.
+    #[serde(rename = "slaveVolume")]
+    pub slave_volume: Option<String>,
+    /// Battery status icon override (portable players).
+    #[serde(rename = "battery")]
+    pub battery: Option<Battery>,
+}
+
+/// Marker for an empty presence element such as `<pairWithSub/>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Present {}
+
+/// Wrapper for `<audioPresetUrl url="..."/>` and `<soundbar_settings url="..."/>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct UrlAttr {
+    #[serde(rename = "@url")]
+    pub url: Option<String>,
+}
+
+/// `<battery icon="..."/>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Battery {
+    #[serde(rename = "@icon")]
+    pub icon: Option<String>,
+}
+
+/// `<bluetoothOutput name="..." codec="..."/>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct BluetoothOutput {
+    #[serde(rename = "@name")]
+    pub name: Option<String>,
+    #[serde(rename = "@codec")]
+    pub codec: Option<String>,
+}
+
+/// `<lrSwap url="..." testSound="..."/>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct LrSwap {
+    #[serde(rename = "@url")]
+    pub url: Option<String>,
+    #[serde(rename = "@testSound")]
+    pub test_sound: Option<String>,
+}
+
+/// `<externalSource id="0" name="HDMI" isBluos="false"><item .../></externalSource>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ExternalSource {
+    #[serde(rename = "@id", default, deserialize_with = "lenient")]
+    pub id: Option<i32>,
+    #[serde(rename = "@name")]
+    pub name: Option<String>,
+    #[serde(rename = "@isBluos", default, deserialize_with = "lenient_bool")]
+    pub is_bluos: Option<bool>,
+    #[serde(default, rename = "item")]
+    pub items: Vec<ExternalSourceItem>,
+}
+
+/// One selectable chassis input inside `<externalSource>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ExternalSourceItem {
+    #[serde(rename = "@id", default, deserialize_with = "lenient")]
+    pub id: Option<i32>,
+    #[serde(rename = "@name", default)]
+    pub name: String,
+    #[serde(rename = "@isBluos", default, deserialize_with = "lenient_bool")]
+    pub is_bluos: Option<bool>,
+}
+
+/// One bonded zone member nested under a modern fixed-group master's `/SyncStatus`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ZoneSlave {
+    #[serde(rename = "@id")]
+    pub id: Option<String>,
+    #[serde(rename = "@port", default, deserialize_with = "lenient")]
+    pub port: Option<u16>,
+    #[serde(rename = "@channelMode")]
+    pub channel_mode: Option<String>,
+    #[serde(rename = "@channelName")]
+    pub channel_name: Option<String>,
+    #[serde(rename = "@modelName")]
+    pub model_name: Option<String>,
+    #[serde(rename = "@icon")]
+    pub icon: Option<String>,
+    #[serde(rename = "@upgrading", default, deserialize_with = "lenient_bool")]
+    pub upgrading: Option<bool>,
+    #[serde(rename = "@zoneSlave", default, deserialize_with = "lenient_bool")]
+    pub zone_slave: Option<bool>,
+    #[serde(rename = "@zoneSubnet")]
+    pub zone_subnet: Option<String>,
+    #[serde(rename = "UpgradeStatusStage1")]
+    pub upgrade_stage1: Option<ZoneSlaveUpgrade>,
+    #[serde(rename = "UpgradeStatusStage2")]
+    pub upgrade_stage2: Option<ZoneSlaveUpgrade>,
+}
+
+/// Nested upgrade status reported for a upgrading `<zoneSlave>` inside its master's `/SyncStatus`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ZoneSlaveUpgrade {
+    #[serde(rename = "@name")]
+    pub name: Option<String>,
+    #[serde(rename = "@model")]
+    pub model: Option<String>,
+    #[serde(rename = "@step", default, deserialize_with = "lenient")]
+    pub step: Option<u32>,
+    #[serde(rename = "@total", default, deserialize_with = "lenient")]
+    pub total: Option<u32>,
+    #[serde(rename = "@percent", default, deserialize_with = "lenient")]
+    pub percent: Option<u32>,
+    #[serde(rename = "@error", default, deserialize_with = "lenient_bool")]
+    pub error: Option<bool>,
+    #[serde(rename = "@abortable", default, deserialize_with = "lenient_bool")]
+    pub abortable: Option<bool>,
+}
+
+impl ZoneSlave {
+    pub fn device_id(&self) -> Option<DeviceId> {
+        peer_device_id(self.id.as_deref()?, self.port)
+    }
+
+    pub fn is_upgrading(&self) -> bool {
+        self.upgrading.unwrap_or(false)
+            || self.upgrade_stage1.is_some()
+            || self.upgrade_stage2.is_some()
+    }
+
+    /// Upgrade progress for this zone slave, if its master reports one.
+    pub fn upgrade_progress(&self) -> Option<crate::upgrade::Progress> {
+        if let Some(s2) = &self.upgrade_stage2 {
+            return Some(crate::upgrade::Progress {
+                second_stage: true,
+                name: s2.name.clone(),
+                model: s2.model.clone(),
+                step: s2.step,
+                total: s2.total,
+                percent: s2.percent,
+                error: s2.error.unwrap_or(false),
+                abortable: s2.abortable.unwrap_or(false),
+            });
+        }
+        if let Some(s1) = &self.upgrade_stage1 {
+            return Some(crate::upgrade::Progress {
+                second_stage: false,
+                name: s1.name.clone(),
+                model: s1.model.clone(),
+                step: s1.step,
+                total: s1.total,
+                percent: s1.percent,
+                error: s1.error.unwrap_or(false),
+                abortable: s1.abortable.unwrap_or(false),
+            });
+        }
+        None
+    }
 }
 
 impl SyncStatus {
     /// The name to show, preferring the marketing name over the model code.
     pub fn display_model(&self) -> &str {
         self.model_name.as_deref().unwrap_or(&self.model)
+    }
+
+    /// Room/group name to display in the player list (uses `zone` on a fixed-group master).
+    pub fn display_name(&self) -> &str {
+        self.zone
+            .as_deref()
+            .filter(|z| !z.trim().is_empty())
+            .unwrap_or(&self.name)
+    }
+
+    /// Whether this player is the master of a fixed group (stereo pair,
+    /// home theater surround zone, or named multi-player group).
+    pub fn is_fixed_group_master(&self) -> bool {
+        self.zone.as_deref().is_some_and(|z| !z.trim().is_empty())
+    }
+
+    /// Whether this player is a managed fixed-group slave.
+    pub fn is_fixed_group_slave(&self) -> bool {
+        self.managed_zone_slave.unwrap_or(false)
+    }
+
+    /// Whether this player carries the `zoneSlave` attribute (pre-3.16 or modern slave).
+    pub fn has_zone_slave_marker(&self) -> bool {
+        self.zone_slave_attr
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("false"))
+    }
+
+    /// Whether this player belongs to any fixed group (as master or slave).
+    pub fn is_in_fixed_group(&self) -> bool {
+        self.is_fixed_group_master() || self.is_fixed_group_slave() || self.has_zone_slave_marker()
+    }
+
+    /// Which kind of fixed group this master leads, if it leads one.
+    pub fn fixed_group_kind(&self) -> Option<crate::zones::FixedGroupKind> {
+        self.is_fixed_group_master().then(|| {
+            crate::zones::FixedGroupKind::infer(
+                self.channel_name.as_deref(),
+                self.channel_mode.as_deref(),
+                self.distance,
+            )
+        })
+    }
+
+    /// Whether this player uses modern zone settings (`/Settings?id=zone`).
+    pub fn is_zone_controller(&self) -> bool {
+        self.zone_controller.unwrap_or(false)
+    }
+
+    pub fn is_subwoofer(&self) -> bool {
+        self.class
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("subwoofer"))
+    }
+
+    pub fn is_hub(&self) -> bool {
+        self.class
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("hub"))
+    }
+
+    /// Whether this device can be selected as a playback target.
+    pub fn is_selectable(&self) -> bool {
+        !self.pair_slave_only.unwrap_or(false) && self.initialized != Some(false) && !self.is_hub()
+    }
+
+    /// Whether this player has fixed output volume (cannot adjust level/mute).
+    pub fn is_fixed_volume(&self) -> bool {
+        self.volume == Some(-1) || self.fixed_volume.unwrap_or(false)
+    }
+
+    /// Whether this player is waiting to pair with a secondary unit.
+    pub fn needs_secondary_player(&self) -> bool {
+        self.waiting_to_pair.unwrap_or(false) && !self.pair_slave_only.unwrap_or(false)
+    }
+
+    /// Whether this player can pair with a Subwoofer+.
+    pub fn can_pair_with_sub(&self) -> bool {
+        self.pair_with_sub.is_some()
+    }
+
+    /// Whether this player exposes a Bluetooth headphones output menu.
+    pub fn supports_bluetooth_output(&self) -> bool {
+        self.bluetooth_output.is_some()
+    }
+
+    /// Whether this player supports L/R channel swapping.
+    pub fn can_swap_channels(&self) -> bool {
+        self.lr_swap.is_some()
+    }
+
+    /// Audio preset setting URL, checking both `audioPresetUrl` and `soundbar_settings`.
+    pub fn effective_audio_preset_url(&self) -> Option<&str> {
+        self.audio_preset_url
+            .as_ref()
+            .and_then(|u| u.url.as_deref())
+            .or_else(|| {
+                self.soundbar_settings
+                    .as_ref()
+                    .and_then(|u| u.url.as_deref())
+            })
+            .filter(|u| !u.is_empty())
+    }
+
+    /// Icon path, preferring battery icon when present.
+    pub fn effective_icon(&self) -> Option<&str> {
+        self.battery
+            .as_ref()
+            .and_then(|b| b.icon.as_deref())
+            .or(self.icon.as_deref())
+            .filter(|i| !i.is_empty())
+    }
+
+    /// Parsed slave dB trim, when reported on `<slaveVolume>`.
+    pub fn slave_volume_db(&self) -> Option<f32> {
+        self.slave_volume
+            .as_deref()?
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+    }
+
+    /// All bonded `<zoneSlave>` device IDs reported by a fixed-group master.
+    pub fn zone_slave_ids(&self) -> impl Iterator<Item = DeviceId> + '_ {
+        self.zone_slaves.iter().filter_map(ZoneSlave::device_id)
     }
 
     pub fn is_grouped(&self) -> bool {
@@ -353,6 +722,21 @@ pub struct Status {
     /// status poll without a second request.
     #[serde(rename = "syncStat")]
     pub sync_stat: Option<String>,
+    /// Whether playback can be transferred to another player via `/MovePlayback`.
+    #[serde(rename = "canMovePlayback", default, deserialize_with = "lenient_bool")]
+    pub can_move_playback: Option<bool>,
+    /// Active Dolby processing mode (`dolbyAtmos`, `dolbySurround`, `channelBased`).
+    #[serde(rename = "dolbyProcessing")]
+    pub dolby_processing: Option<String>,
+    /// Whether autofill tracks are appended to the queue (`1` when active).
+    #[serde(default, deserialize_with = "lenient")]
+    pub autofill: Option<u8>,
+    /// Classical work name, when provided by the service.
+    pub work: Option<String>,
+    #[serde(rename = "twoline_title1")]
+    pub twoline_title1: Option<String>,
+    #[serde(rename = "twoline_title2")]
+    pub twoline_title2: Option<String>,
 
     /// What the current source can actually do. See [`Status::can`].
     pub actions: Option<Actions>,
@@ -398,6 +782,18 @@ pub struct Action {
     pub interval: Option<i32>,
     #[serde(rename = "@type")]
     pub kind: Option<String>,
+    #[serde(rename = "@hide", default, deserialize_with = "lenient")]
+    pub hide: Option<u8>,
+    #[serde(rename = "@text")]
+    pub text: Option<String>,
+    #[serde(rename = "@icon")]
+    pub icon: Option<String>,
+    #[serde(rename = "@desktopApp")]
+    pub desktop_app: Option<String>,
+    #[serde(rename = "@desktopInstall")]
+    pub desktop_install: Option<String>,
+    #[serde(rename = "@notification")]
+    pub notification: Option<String>,
 }
 
 impl Status {
@@ -407,6 +803,27 @@ impl Status {
 
     pub fn is_muted(&self) -> bool {
         self.mute.unwrap_or(0) != 0
+    }
+
+    pub fn is_fixed_volume(&self) -> bool {
+        self.volume == Some(-1)
+    }
+
+    pub fn can_move_playback(&self) -> bool {
+        self.can_move_playback.unwrap_or(false)
+    }
+
+    /// Return `(url, interval_secs)` if the player offers a podcast-style
+    /// interval nudge for `name` (`"skip"` or `"back"`).
+    pub fn interval_action(&self, name: &str) -> Option<(&str, u32)> {
+        self.actions().iter().find_map(|a| {
+            if a.name != name {
+                return None;
+            }
+            let url = a.url.as_deref().filter(|u| !u.is_empty())?;
+            let secs = u32::try_from(a.interval?).ok().filter(|&s| s > 0)?;
+            Some((url, secs))
+        })
     }
 
     pub fn shuffle_on(&self) -> bool {
@@ -1056,5 +1473,96 @@ mod tests {
         );
         let slaves: Vec<String> = sync.slave_ids().map(|id| id.to_string()).collect();
         assert_eq!(slaves, vec!["192.0.2.11:11000", "127.0.0.1:11001"]);
+    }
+
+    #[test]
+    fn parses_fixed_group_master_slave_and_hardware_sync_fields() {
+        let master: SyncStatus = quick_xml::de::from_str(
+            r#"<SyncStatus etag="12" id="192.0.2.10:11000" name="Flex L" model="P100"
+                modelName="PULSE FLEX" zone="Living Room" zoneMaster="true" zoneController="true"
+                zoneUngroup="/RemoveSlave?slaves=192.0.2.11&amp;ports=11000"
+                channelMode="left" channelName="Left" volume="-1" hasSubwoofer="true"
+                initialized="true">
+                <zoneSlave id="192.0.2.11" port="11000" channelMode="right" channelName="Right"
+                    modelName="PULSE FLEX" icon="/images/players/P100.png" upgrading="true" zoneSlave="true">
+                    <UpgradeStatusStage2 name="Flex R" model="P100" step="2" total="4" percent="50"/>
+                </zoneSlave>
+                <audioPresetUrl url="/Settings?id=audioModes"/>
+                <externalSource id="1" name="HDMI" isBluos="false">
+                    <item id="0" name="BluOS" isBluos="true"/>
+                    <item id="1" name="HDMI" isBluos="false"/>
+                </externalSource>
+                <lrSwap url="/lrSwap" testSound="/PlayTestSound?sound=1"/>
+                <bluetoothOutput name="HD 650" codec="aptX"/>
+                <pairWithSub/>
+                <battery icon="/images/battery_80.png"/>
+            </SyncStatus>"#,
+        )
+        .unwrap();
+
+        assert!(master.is_fixed_group_master());
+        assert_eq!(master.display_name(), "Living Room");
+        assert_eq!(
+            master.fixed_group_kind(),
+            Some(crate::zones::FixedGroupKind::Stereo)
+        );
+        assert!(master.is_zone_controller());
+        assert!(master.is_fixed_volume());
+        assert!(master.can_pair_with_sub());
+        assert!(master.supports_bluetooth_output());
+        assert!(master.can_swap_channels());
+        assert_eq!(
+            master.effective_audio_preset_url(),
+            Some("/Settings?id=audioModes")
+        );
+        assert_eq!(master.effective_icon(), Some("/images/battery_80.png"));
+        assert_eq!(master.zone_slaves.len(), 1);
+        assert_eq!(
+            master.zone_slaves[0].device_id().unwrap().to_string(),
+            "192.0.2.11:11000"
+        );
+        assert!(master.zone_slaves[0].is_upgrading());
+        let up = master.zone_slaves[0].upgrade_progress().unwrap();
+        assert!(up.second_stage);
+        assert_eq!(up.bar(), Some(50));
+        assert_eq!(master.external_source.as_ref().unwrap().items.len(), 2);
+
+        let slave: SyncStatus = quick_xml::de::from_str(
+            r#"<SyncStatus etag="12" id="192.0.2.11:11000" name="Flex R" model="P100"
+                zoneSlave="true" managedZoneSlave="true" channelMode="right" channelName="Right"
+                distance="1.6" initialized="true">
+                <master port="11000" reconnecting="false">192.0.2.10</master>
+                <slaveVolume>-2.0</slaveVolume>
+            </SyncStatus>"#,
+        )
+        .unwrap();
+        assert!(slave.is_fixed_group_slave());
+        assert!(slave.has_zone_slave_marker());
+        assert!(slave.is_in_fixed_group());
+        assert_eq!(slave.distance, Some(1.6));
+        assert_eq!(slave.slave_volume_db(), Some(-2.0));
+    }
+
+    #[test]
+    fn parses_status_move_playback_dolby_and_interval_actions() {
+        let s: Status = quick_xml::de::from_str(
+            r#"<status etag="9">
+                <volume>-1</volume>
+                <canMovePlayback>true</canMovePlayback>
+                <dolbyProcessing>dolbyAtmos</dolbyProcessing>
+                <autofill>1</autofill>
+                <actions>
+                    <action name="back" interval="15" url="/Action?back=15"/>
+                    <action name="skip" interval="30" url="/Action?skip=30"/>
+                </actions>
+            </status>"#,
+        )
+        .unwrap();
+        assert!(s.is_fixed_volume());
+        assert!(s.can_move_playback());
+        assert_eq!(s.dolby_processing.as_deref(), Some("dolbyAtmos"));
+        assert_eq!(s.autofill, Some(1));
+        assert_eq!(s.interval_action("back"), Some(("/Action?back=15", 15)));
+        assert_eq!(s.interval_action("skip"), Some(("/Action?skip=30", 30)));
     }
 }

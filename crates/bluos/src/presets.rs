@@ -48,6 +48,20 @@ pub struct Preset {
     pub url: Option<String>,
     #[serde(rename = "@image")]
     pub image: Option<String>,
+    /// Optional volume (0..=100) recalled when the preset runs.
+    #[serde(
+        rename = "@volume",
+        default,
+        deserialize_with = "crate::status::lenient"
+    )]
+    pub volume: Option<i32>,
+    /// Whether the preset enables shuffle when recalled.
+    #[serde(
+        rename = "@shuffle",
+        default,
+        deserialize_with = "crate::status::lenient_bool"
+    )]
+    pub shuffle: Option<bool>,
 }
 
 impl Presets {
@@ -145,5 +159,18 @@ mod tests {
             assert_eq!(parsed.prid, None);
             assert_eq!(parsed.presets.len(), 1);
         }
+    }
+
+    #[test]
+    fn reads_optional_volume_and_shuffle_attributes() {
+        let xml = r#"<presets prid="7">
+  <preset id="2" name="Morning" url="RadioParadise:/0:20" volume="35" shuffle="1"/>
+  <preset id="3" name="Quiet" url="TuneIn:s1" volume="" shuffle="0"/>
+</presets>"#;
+        let parsed: Presets = quick_xml::de::from_str(xml).expect("parses");
+        assert_eq!(parsed.presets[0].volume, Some(35));
+        assert_eq!(parsed.presets[0].shuffle, Some(true));
+        assert_eq!(parsed.presets[1].volume, None);
+        assert_eq!(parsed.presets[1].shuffle, Some(false));
     }
 }

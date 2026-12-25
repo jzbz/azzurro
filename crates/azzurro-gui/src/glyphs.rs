@@ -211,6 +211,8 @@ pub fn row_glyph(section: SectionKind, item: &Item) -> Option<Glyph> {
     // settled before what the row is, so neither turns on the answer.
     if section == SectionKind::SelectorMenu {
         Some(service_glyph(named))
+    } else if section == SectionKind::SortMenu {
+        Some(Glyph::Settings)
     } else if item.action.as_ref().is_some_and(Action::is_browse_menu) {
         Some(menu_glyph(named))
     } else if item.is_object() {

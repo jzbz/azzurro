@@ -470,6 +470,23 @@ fn on_subnet(ip: u32, mask: u32, candidate: u32) -> bool {
 /// this is what the official controller computes. Loopback and non-IPv4
 /// interfaces are dropped; if that leaves nothing, fall back to the limited
 /// broadcast address, which at least reaches a directly attached segment.
+/// Sorted snapshot of active non-loopback IPv4 `(interface, address)` pairs,
+/// used to detect network interface or subnet changes and join mDNS multicast.
+pub fn interface_signature() -> Vec<(String, Ipv4Addr)> {
+    let mut list: Vec<(String, Ipv4Addr)> = if_addrs::get_if_addrs()
+        .into_iter()
+        .flatten()
+        .filter(|iface| !iface.is_loopback())
+        .filter_map(|iface| match iface.addr {
+            if_addrs::IfAddr::V4(v4) => Some((iface.name, v4.ip)),
+            if_addrs::IfAddr::V6(_) => None,
+        })
+        .collect();
+    list.sort();
+    list.dedup();
+    list
+}
+
 fn broadcast_targets() -> Vec<Ipv4Addr> {
     targets_from(
         if_addrs::get_if_addrs()

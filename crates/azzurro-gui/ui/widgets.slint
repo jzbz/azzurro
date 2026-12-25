@@ -668,6 +668,10 @@ export component ClockRoom inherits Text {
 export component Level inherits HorizontalLayout {
     in property <int> value;
     in property <bool> muted: false;
+    // True when the player's output is fixed (e.g. external preamp / volume == -1).
+    in property <bool> fixed: false;
+    // Optional formatted readout (e.g. "-24.5 dB"). Empty shows the 0..100 integer.
+    in property <string> readout: "";
     // False while the player cannot answer — upgrading its firmware, or simply
     // not there. The controls are drawn faded and take no presses, because a
     // volume that silently does nothing reads as the app being broken.
@@ -678,6 +682,8 @@ export component Level inherits HorizontalLayout {
     callback changed(int);
     callback toggle-mute();
 
+    property <bool> interactive: root.enabled && !root.fixed;
+
     spacing: Theme.tight;
 
     // Every child here is a different height, and a row does not center what
@@ -687,11 +693,11 @@ export component Level inherits HorizontalLayout {
 
         IconButton {
             glyph: root.muted ? Icons.muted : Icons.volume;
-            label: root.muted ? "Unmute" : "Mute";
+            label: root.fixed ? "Fixed volume" : (root.muted ? "Unmute" : "Mute");
             size: 26px;
             glyph-size: 15px;
-            tint: root.muted ? Theme.faint : Theme.dim;
-            enabled: root.enabled;
+            tint: (root.muted || root.fixed) ? Theme.faint : Theme.dim;
+            enabled: root.interactive;
             clicked => { root.toggle-mute(); }
         }
     }
@@ -706,7 +712,7 @@ export component Level inherits HorizontalLayout {
             label: "Quieter";
             size: 20px;
             glyph-size: 11px;
-            enabled: root.enabled && !root.muted;
+            enabled: root.interactive && !root.muted;
             clicked => { root.changed(Math.max(0, root.value - root.step)); }
         }
     }
@@ -720,9 +726,9 @@ export component Level inherits HorizontalLayout {
             // bar is for a deliberate drag, not for a passing click.
             jump-to-click: false;
             always-handle: true;
-            label: "Volume";
-            enabled: root.enabled && !root.muted;
-            value: root.value / 100;
+            label: root.fixed ? "Fixed volume" : "Volume";
+            enabled: root.interactive && !root.muted;
+            value: root.fixed ? 1.0 : (root.value / 100);
             seek(fraction) => { root.changed(Math.round(fraction * 100)); }
         }
     }
@@ -735,19 +741,19 @@ export component Level inherits HorizontalLayout {
             label: "Louder";
             size: 20px;
             glyph-size: 11px;
-            enabled: root.enabled && !root.muted;
+            enabled: root.interactive && !root.muted;
             clicked => { root.changed(Math.min(100, root.value + root.step)); }
         }
     }
 
-    // Fixed width holding "100" so the slider never shifts sideways while
-    // dragging across 9 -> 10 or 99 -> 100.
+    // Fixed width holding "100" (or a dB / FIX readout) so the slider never
+    // shifts sideways while dragging.
     Text {
-        width: 24px;
-        text: root.muted ? "\u{2014}" : root.value;
-        font-size: Theme.small-size;
+        width: (root.fixed || root.readout != "") ? 42px : 24px;
+        text: root.fixed ? "FIXED" : (root.muted ? "\u{2014}" : (root.readout != "" ? root.readout : root.value));
+        font-size: (root.fixed || root.readout != "") ? Theme.micro-size : Theme.small-size;
         font-weight: 600;
-        color: root.muted ? Theme.faint : Theme.dim;
+        color: (root.muted || root.fixed) ? Theme.faint : Theme.dim;
         vertical-alignment: center;
         horizontal-alignment: right;
     }

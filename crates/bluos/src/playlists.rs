@@ -114,7 +114,7 @@ pub fn parse(xml: &str) -> Result<AddToPlaylist> {
                 let mut a = attributes(e);
 
                 match name {
-                    "addToPlaylistOptions" => {
+                    "addToPlaylistOptions" | "saveQueueOptions" => {
                         seen_root = true;
                         out.service = a.remove("service");
                     }
@@ -429,5 +429,25 @@ mod tests {
             .map(|p| p.name.as_str())
             .collect();
         assert_eq!(names, ["Rock & Roll", "Drum & Bass", "&"]);
+    }
+
+    #[test]
+    fn save_queue_options_root_is_parsed_like_add_to_playlist_options() {
+        let xml = r#"<saveQueueOptions>
+  <urlPath>/SaveQueue</urlPath>
+  <requestParameter>mode=replace</requestParameter>
+  <playlists service="LocalMusic" serviceName="BluOS" create="1">
+    <name>Evening Mix</name>
+  </playlists>
+</saveQueueOptions>"#;
+        let options = parse(xml).expect("parses saveQueueOptions");
+        assert_eq!(options.url_path, "/SaveQueue");
+        assert_eq!(
+            options.parameters,
+            vec![("mode".to_owned(), "replace".to_owned())]
+        );
+        assert_eq!(options.groups.len(), 1);
+        assert_eq!(options.groups[0].playlists[0].name, "Evening Mix");
+        assert!(options.groups[0].can_create);
     }
 }

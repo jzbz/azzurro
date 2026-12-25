@@ -72,6 +72,17 @@ pub enum Error {
     },
 }
 
+impl Error {
+    /// Whether this error is an HTTP 401 Unauthorized response from a player.
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(
+            self,
+            Self::Http { cause, .. }
+                if cause.status() == Some(reqwest::StatusCode::UNAUTHORIZED)
+        )
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Where a failed request went: the address it was sent to and its path.

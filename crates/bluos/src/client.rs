@@ -37,6 +37,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// against its own thirty-second default.
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Zone creation and hardware pairing can coordinate reboots/handshakes across
+/// multiple players, so give them a generous ceiling beyond normal commands.
+const ZONE_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// How long to wait for a connection to open, separately from the reply.
 ///
 /// Without it, opening a connection is bounded only by the request's own
@@ -171,28 +175,19 @@ pub struct Client {
     /// app clones a client per task. A filter chosen on the browse screen has
     /// to be in force for the request that redraws it.
     context: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// In-memory UI session context returned in `x-sovi-ui-session-context`
+    /// and echoed back on subsequent requests.
+    session_context: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Whether `x-sovi-ui-autofill: 1` is sent on browse/play requests.
+    autofill: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Optional HTTP Basic credentials when a player requires authentication.
+    auth: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
 }
 
-/// The header the player hands its UI context back in, and expects to see
-/// again.
-///
-/// **Observed, and not documented anywhere.** Choosing "CD Quality" on Radio
-/// Paradise fires `/ui/action?Cfilter=RadioParadise-~4`, which answers 200
-/// with an empty body and this header:
-///
-/// ```text
-/// X-Sovi-Ui-Context: eyJ2IjoxLCJmaWx0ZXJzIjp7IlJhZGlvUGFyYWRpc2UtIjoiNCJ9fQo=
-/// ```
-///
-/// which is base64 for `{"v":1,"filters":{"RadioParadise-":"4"}}`. The filter
-/// is not state the player keeps — it is state the *client* keeps and returns.
-/// Without echoing it, every request is answered as though nothing had been
-/// chosen, and the screen redraws exactly as it was: the action succeeds, the
-/// refresh happens, and nothing changes.
-///
-/// Treated as opaque. It is base64 JSON today and this crate does not care;
-/// what it is for is round-tripping.
 const UI_CONTEXT: &str = "x-sovi-ui-context";
+const UI_SESSION_CONTEXT: &str = "x-sovi-ui-session-context";
+const UI_AUTOFILL: &str = "x-sovi-ui-autofill";
+const SOVI_TZ: &str = "x-sovi-tz";
 
 /// How much of that header is worth keeping.
 ///
@@ -446,7 +441,30 @@ impl Client {
             base: id.base_url(),
             http,
             context: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            session_context: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            autofill: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            auth: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Enable or disable the `x-sovi-ui-autofill: 1` request header.
+    pub fn set_autofill(&self, on: bool) {
+        self.autofill
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn autofill(&self) -> bool {
+        self.autofill.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Supply or clear HTTP Basic credentials for a password-protected player.
+    pub fn set_credentials(&self, credentials: Option<(String, String)>) {
+        *self.auth.lock().unwrap() = credentials;
+    }
+
+    /// The player's UI session context as it stands, if it has handed one over.
+    pub fn ui_session_context(&self) -> Option<String> {
+        self.session_context.lock().unwrap().clone()
     }
 
     /// The player's UI context as it stands, if it has handed one over.
@@ -515,6 +533,21 @@ impl Client {
     pub async fn playlist_options(&self, uri: &str) -> Result<crate::playlists::AddToPlaylist> {
         let body = self.get_text(uri, &[], REQUEST_TIMEOUT).await?;
         crate::playlists::parse(&body)
+    }
+
+    /// Where the current play queue can be saved (`<saveQueueOptions>`).
+    pub async fn save_queue_options(&self, uri: &str) -> Result<crate::playlists::AddToPlaylist> {
+        let body = self.get_text(uri, &[], REQUEST_TIMEOUT).await?;
+        crate::playlists::parse(&body)
+    }
+
+    /// Resolve a `sovi://` deep link via the player's `resolveSoviURL` endpoint
+    /// from `/ui/Configuration`.
+    pub async fn resolve_sovi_url(&self, endpoint: &str, url: &str) -> Result<Screen> {
+        let body = self
+            .get_text(endpoint, &[("url", url)], REQUEST_TIMEOUT)
+            .await?;
+        crate::screen::parse(&body)
     }
 
     /// Put the track on a playlist, making it first if `name` is a new one.
@@ -606,7 +639,10 @@ impl Client {
     /// explains itself there — the preset reorder route answers a malformed
     /// write with `must be application/json` — and an error that says only
     /// "400 Bad Request" leaves nobody able to tell which mistake it was.
-    async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    async fn send(&self, mut request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        if let Some((user, pass)) = self.auth.lock().unwrap().clone() {
+            request = request.basic_auth(user, Some(pass));
+        }
         let response = request.send().await.map_err(|cause| Error::Http {
             device: self.id,
             cause,
@@ -635,12 +671,20 @@ impl Client {
             .query(query)
             .header("x-sovi-schema-version", SCHEMA_VERSION)
             .header("x-sovi-ui-schema-version", UI_SCHEMA_VERSION)
+            .header(SOVI_TZ, time_zone())
             .timeout(timeout);
+
+        if self.autofill() {
+            request = request.header(UI_AUTOFILL, "1");
+        }
 
         // Whatever the player last told us to remember. See `UI_CONTEXT`: a
         // filter is the client's to carry, not the player's to keep.
         if let Some(context) = self.ui_context() {
             request = request.header(UI_CONTEXT, context);
+        }
+        if let Some(session) = self.ui_session_context() {
+            request = request.header(UI_SESSION_CONTEXT, session);
         }
 
         let response = self.send(request).await?;
@@ -649,31 +693,31 @@ impl Client {
         self.body(response).await
     }
 
-    /// Keep the UI context a response carried, if it carried one.
+    /// Keep the UI context and session context a response carried, if any.
     ///
     /// A response without the header leaves what is held alone rather than
     /// clearing it: most requests do not carry one, and treating those as
     /// "forget the filter" would undo a choice on the very next poll.
     fn remember_context(&self, response: &reqwest::Response) {
-        let Some(value) = response.headers().get(UI_CONTEXT) else {
-            return;
-        };
-        let Ok(value) = value.to_str() else {
-            tracing::debug!(device = %self.id, "ui context is not text; ignoring it");
-            return;
-        };
-        if value.len() > MAX_UI_CONTEXT {
-            tracing::debug!(
-                device = %self.id,
-                "ui context is {} bytes; ignoring it",
-                value.len()
-            );
-            return;
+        if let Some(value) = response.headers().get(UI_CONTEXT)
+            && let Ok(value) = value.to_str()
+            && value.len() <= MAX_UI_CONTEXT
+        {
+            let mut held = self.context.lock().unwrap();
+            if held.as_deref() != Some(value) {
+                tracing::debug!(device = %self.id, "the player changed its ui context");
+                *held = Some(value.to_owned());
+            }
         }
-        let mut held = self.context.lock().unwrap();
-        if held.as_deref() != Some(value) {
-            tracing::debug!(device = %self.id, "the player changed its ui context");
-            *held = Some(value.to_owned());
+        if let Some(value) = response.headers().get(UI_SESSION_CONTEXT)
+            && let Ok(value) = value.to_str()
+            && value.len() <= MAX_UI_CONTEXT
+            && !value.is_empty()
+        {
+            let mut held = self.session_context.lock().unwrap();
+            if held.as_deref() != Some(value) {
+                *held = Some(value.to_owned());
+            }
         }
     }
 
@@ -1334,6 +1378,14 @@ impl Client {
         if let Some(image) = preset.image.as_deref() {
             query.push(("image", image));
         }
+        let vol_str;
+        if let Some(vol) = preset.volume {
+            vol_str = vol.min(100).to_string();
+            query.push(("volume", &vol_str));
+        }
+        if preset.shuffle == Some(true) {
+            query.push(("shuffle", "1"));
+        }
         self.command("/SetPreset", &query).await
     }
 
@@ -1369,7 +1421,157 @@ impl Client {
         if let Some(image) = preset.image.as_deref() {
             query.push(("image", image));
         }
+        let vol_str;
+        if let Some(vol) = preset.volume {
+            vol_str = vol.min(100).to_string();
+            query.push(("volume", &vol_str));
+        }
+        if preset.shuffle == Some(true) {
+            query.push(("shuffle", "1"));
+        }
         self.command("/SetPreset", &query).await
+    }
+
+    /// Delete the preset in `slot` (`GET /SetPreset?id=<slot>&delete=1`).
+    pub async fn delete_preset(&self, slot: u32) -> Result<()> {
+        let slot = slot.to_string();
+        self.command("/SetPreset", &[("id", slot.as_str()), ("delete", "1")])
+            .await
+    }
+
+    /// Download a settings backup or export file served by the player
+    /// (`class="download"`), capped at 32 MiB. Returns bytes and optional
+    /// filename from `Content-Disposition`.
+    pub async fn download_setting(&self, url: &str) -> Result<(Vec<u8>, Option<String>)> {
+        const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
+        let resolved = self.resolve(&self.base, url)?;
+        let request = self.http.get(resolved).timeout(Duration::from_secs(60));
+        let mut response = self.send(request).await?;
+        let filename = response
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(extract_filename);
+        let mut out = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|cause| Error::Http {
+            device: self.id,
+            cause,
+            body: String::new(),
+        })? {
+            if out.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
+                return Err(Error::Oversized {
+                    device: self.id,
+                    limit: MAX_DOWNLOAD_BYTES,
+                });
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok((out, filename))
+    }
+
+    /// Upload a file to a `class="upload"` setting endpoint using
+    /// `multipart/form-data` with field name `file`.
+    pub async fn upload_setting(&self, url: &str, filename: &str, bytes: &[u8]) -> Result<String> {
+        let boundary = "----AzzurroUploadBoundary7f9a3e2c";
+        let safe_name: String = filename
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\\' | '/'))
+            .collect();
+        let safe_name = if safe_name.is_empty() {
+            "upload.bin"
+        } else {
+            safe_name.as_str()
+        };
+        let mut body = Vec::with_capacity(bytes.len() + 256);
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let resolved = self.resolve(&self.base, url)?;
+        let request = self
+            .http
+            .post(resolved)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .timeout(Duration::from_secs(60))
+            .body(body);
+        let response = self.send(request).await?;
+        self.body(response).await
+    }
+
+    /// Add a local SMB/CIFS share via the player's port-80 `/AddShare` API.
+    pub async fn add_share(
+        &self,
+        sharename: &str,
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<()> {
+        let mut form = String::new();
+        let push_pair = |buf: &mut String, k: &str, v: &str| {
+            if !buf.is_empty() {
+                buf.push('&');
+            }
+            buf.push_str(k);
+            buf.push('=');
+            buf.push_str(
+                &percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string(),
+            );
+        };
+        push_pair(&mut form, "sharename", sharename);
+        if let Some(u) = username.filter(|s| !s.is_empty()) {
+            push_pair(&mut form, "username", u);
+        }
+        if let Some(p) = password.filter(|s| !s.is_empty()) {
+            push_pair(&mut form, "password", p);
+        }
+        let web_base = format!("http://{}", self.id.host);
+        let request = self
+            .http
+            .post(self.resolve(&web_base, "/AddShare")?)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .timeout(REQUEST_TIMEOUT)
+            .body(form);
+        let response = self.send(request).await?;
+        let body = self.body(response).await?;
+        if let Some(msg) = crate::zones::parse_error_message(&body) {
+            return Err(Error::Refused(msg));
+        }
+        Ok(())
+    }
+
+    /// Remove a local network share via the player's port-80 `/RemoveShare` API.
+    pub async fn remove_share(&self, sharename: &str) -> Result<()> {
+        let body = format!(
+            "sharename={}",
+            percent_encoding::utf8_percent_encode(sharename, percent_encoding::NON_ALPHANUMERIC)
+        );
+        let web_base = format!("http://{}", self.id.host);
+        let request = self
+            .http
+            .post(self.resolve(&web_base, "/RemoveShare")?)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .timeout(REQUEST_TIMEOUT)
+            .body(body);
+        self.send(request).await.map(drop)
+    }
+
+    /// Trigger a music library reindex (`GET /Reindex`).
+    pub async fn reindex(&self) -> Result<()> {
+        self.command("/Reindex", &[]).await
     }
 
     /// Put the presets in a new order.
@@ -1488,9 +1690,34 @@ impl Client {
             .await
     }
 
+    /// Set volume with an explicit `tell_slaves` flag (`true` adjusts the whole
+    /// ad-hoc group proportionally; `false` adjusts only this player).
+    pub async fn set_volume_with_slaves(&self, level: i32, tell_slaves: bool) -> Result<()> {
+        self.command(
+            "/Volume",
+            &[
+                ("level", &level.clamp(0, 100).to_string()),
+                ("tell_slaves", if tell_slaves { "1" } else { "0" }),
+            ],
+        )
+        .await
+    }
+
     pub async fn set_mute(&self, on: bool) -> Result<()> {
         self.command("/Volume", &[("mute", if on { "1" } else { "0" })])
             .await
+    }
+
+    /// Mute or unmute with an explicit `tell_slaves` flag for ad-hoc groups.
+    pub async fn set_mute_with_slaves(&self, on: bool, tell_slaves: bool) -> Result<()> {
+        self.command(
+            "/Volume",
+            &[
+                ("mute", if on { "1" } else { "0" }),
+                ("tell_slaves", if tell_slaves { "1" } else { "0" }),
+            ],
+        )
+        .await
     }
 
     pub async fn set_shuffle(&self, on: bool) -> Result<()> {
@@ -1580,6 +1807,30 @@ impl Client {
         .await
     }
 
+    /// Group multiple slaves under this player in one `/AddSlave` call.
+    pub async fn add_slaves(&self, slaves: &[DeviceId]) -> Result<()> {
+        if slaves.is_empty() {
+            return Ok(());
+        }
+        let hosts = slaves
+            .iter()
+            .map(|s| s.host.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let ports = slaves
+            .iter()
+            .map(|s| s.port.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        self.get_text(
+            "/AddSlave",
+            &[("slaves", &hosts), ("ports", &ports)],
+            ZONE_TIMEOUT,
+        )
+        .await
+        .map(drop)
+    }
+
     /// Break `slave` out of this player's group. Called on the master.
     pub async fn remove_slave(&self, slave: DeviceId) -> Result<()> {
         self.command(
@@ -1591,6 +1842,324 @@ impl Client {
         )
         .await
     }
+
+    /// Remove `slave` with `force=0|1` and `schemaVersion`. When `force` is
+    /// false and the player returns an `<error>` prompt (e.g. removing the
+    /// master from an active group), returns `Ok(Some(message))` so the caller
+    /// can ask for confirmation and retry with `force = true`.
+    pub async fn remove_slave_checked(
+        &self,
+        slave: DeviceId,
+        force: bool,
+    ) -> Result<Option<String>> {
+        let host = slave.host.to_string();
+        let port = slave.port.to_string();
+        let force_flag = if force { "1" } else { "0" };
+        let body = self
+            .get_text(
+                "/RemoveSlave",
+                &[
+                    ("slave", &host),
+                    ("port", &port),
+                    ("force", force_flag),
+                    ("schemaVersion", SCHEMA_VERSION),
+                ],
+                REQUEST_TIMEOUT,
+            )
+            .await?;
+        if let Some(msg) = crate::zones::parse_error_message(&body) {
+            return Ok(Some(msg));
+        }
+        Ok(None)
+    }
+
+    /// Break multiple slaves out of this player's group in one `/RemoveSlave` call.
+    pub async fn remove_slaves(&self, slaves: &[DeviceId]) -> Result<()> {
+        if slaves.is_empty() {
+            return Ok(());
+        }
+        let hosts = slaves
+            .iter()
+            .map(|s| s.host.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let ports = slaves
+            .iter()
+            .map(|s| s.port.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        self.command("/RemoveSlave", &[("slaves", &hosts), ("ports", &ports)])
+            .await
+    }
+
+    /// Create a persistent fixed group (stereo pair, multi-player group, or
+    /// home theater surround zone) with this player as master.
+    pub async fn create_fixed_group(&self, spec: &crate::zones::FixedGroupSpec) -> Result<()> {
+        let pairs = spec.to_query()?;
+        let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let body = self.get_text("/AddSlave", &borrowed, ZONE_TIMEOUT).await?;
+        if let Some(msg) = crate::zones::parse_error_message(&body) {
+            return Err(Error::Refused(msg));
+        }
+        Ok(())
+    }
+
+    /// Dissolve a fixed group, using the master's `zoneUngroup` path when
+    /// advertised or falling back to `/RemoveSlave?slaves=…&ports=…`.
+    pub async fn remove_fixed_group(
+        &self,
+        zone_ungroup: Option<&str>,
+        slaves: &[DeviceId],
+    ) -> Result<()> {
+        if let Some(path) = zone_ungroup.filter(|p| !p.trim().is_empty()) {
+            let body = self.get_text(path, &[], ZONE_TIMEOUT).await?;
+            if let Some(msg) = crate::zones::parse_error_message(&body) {
+                return Err(Error::Refused(msg));
+            }
+            return Ok(());
+        }
+        self.remove_slaves(slaves).await
+    }
+
+    /// Pair a wireless Subwoofer+ to this player.
+    pub async fn pair_subwoofer(&self, sub: DeviceId) -> Result<()> {
+        let host = sub.host.to_string();
+        let port = sub.port.to_string();
+        let body = self
+            .get_text(
+                "/AddSlave",
+                &[
+                    ("slave", &host),
+                    ("ports", &port),
+                    ("slaveChannelMode", "subwoofer"),
+                    ("pairSlave", "1"),
+                ],
+                ZONE_TIMEOUT,
+            )
+            .await?;
+        if let Some(msg) = crate::zones::parse_error_message(&body) {
+            return Err(Error::Refused(msg));
+        }
+        Ok(())
+    }
+
+    /// List secondary speakers waiting to pair with this primary unit.
+    pub async fn unpaired_slaves(&self) -> Result<Vec<crate::zones::UnpairedSlave>> {
+        let body = self
+            .get_text("/GetUnpairedSlaves", &[], REQUEST_TIMEOUT)
+            .await?;
+        crate::zones::parse_unpaired_slaves(&body)
+    }
+
+    /// Pair a secondary speaker using the `pairUrl` returned by
+    /// [`Self::unpaired_slaves`].
+    pub async fn pair_secondary(
+        &self,
+        pair_url: &str,
+        master_channel: crate::zones::ChannelMode,
+        slave_channel: crate::zones::ChannelMode,
+    ) -> Result<Option<crate::zones::PairedZoneSlave>> {
+        let body = self
+            .get_text(
+                pair_url,
+                &[
+                    ("channelMode", master_channel.as_str()),
+                    ("slaveChannelMode", slave_channel.as_str()),
+                ],
+                ZONE_TIMEOUT,
+            )
+            .await?;
+        crate::zones::parse_add_slave(&body)
+    }
+
+    /// Read per-channel trim from `/SlaveVolume` (directly on a pre-3.16 slave
+    /// when `slave` is `None`, or proxied through a zone controller when `Some`).
+    pub async fn slave_volume(&self, slave: Option<DeviceId>) -> Result<crate::zones::SlaveVolume> {
+        let body = match slave {
+            Some(s) => {
+                let host = s.host.to_string();
+                let port = s.port.to_string();
+                self.get_text(
+                    "/SlaveVolume",
+                    &[("slave", &host), ("port", &port)],
+                    REQUEST_TIMEOUT,
+                )
+                .await?
+            }
+            None => self.get_text("/SlaveVolume", &[], REQUEST_TIMEOUT).await?,
+        };
+        crate::zones::parse_slave_volume(&body)
+    }
+
+    /// Adjust per-channel trim in dB on `/SlaveVolume`.
+    pub async fn set_slave_volume(
+        &self,
+        slave: Option<DeviceId>,
+        db: f32,
+    ) -> Result<crate::zones::SlaveVolume> {
+        if !db.is_finite() {
+            return Err(Error::Refused("slave volume dB must be finite".to_owned()));
+        }
+        let db_str = format!("{db:.1}");
+        let body = match slave {
+            Some(s) => {
+                let host = s.host.to_string();
+                let port = s.port.to_string();
+                self.get_text(
+                    "/SlaveVolume",
+                    &[("slave", &host), ("port", &port), ("db", &db_str)],
+                    REQUEST_TIMEOUT,
+                )
+                .await?
+            }
+            None => {
+                self.get_text("/SlaveVolume", &[("db", &db_str)], REQUEST_TIMEOUT)
+                    .await?
+            }
+        };
+        crate::zones::parse_slave_volume(&body)
+    }
+
+    /// Start or stop a speaker identification / calibration test tone.
+    pub async fn play_test_sound(
+        &self,
+        on: bool,
+        volume: u8,
+        pink_noise: bool,
+        channel: Option<&str>,
+    ) -> Result<()> {
+        let sound = if on { "1" } else { "0" };
+        let vol = volume.min(100).to_string();
+        let mut query: Vec<(&str, &str)> = vec![("sound", sound), ("volume", &vol)];
+        if pink_noise {
+            query.push(("type", "pinknoise"));
+        }
+        if let Some(ch) = channel.filter(|c| !c.is_empty()) {
+            query.push(("channel", ch));
+        }
+        self.command("/PlayTestSound", &query).await
+    }
+
+    /// Transfer active playback and queue from this player to `target`.
+    pub async fn move_playback(&self, target: DeviceId) -> Result<()> {
+        let host = target.host.to_string();
+        let port = target.port.to_string();
+        self.command("/MovePlayback", &[("id", &host), ("port", &port)])
+            .await
+    }
+
+    /// Switch an external chassis input (e.g. NAD / DALI Sound Hub).
+    pub async fn set_external_source(&self, id: &str) -> Result<()> {
+        self.command("/ExternalSource", &[("id", id)]).await
+    }
+
+    /// Rename this player (`GET /Name?set=...`).
+    pub async fn rename(&self, name: &str) -> Result<()> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Refused("a player name cannot be empty".to_owned()));
+        }
+        self.command("/Name", &[("set", trimmed)]).await
+    }
+
+    /// Mark a freshly configured player as initialized.
+    pub async fn set_initialized(&self) -> Result<()> {
+        self.command("/SetInitialized", &[]).await
+    }
+
+    /// Read the player's quick audio preset / listening mode list from
+    /// `SyncStatus::effective_audio_preset_url()`.
+    pub async fn audio_preset(&self, path: &str) -> Result<crate::zones::AudioPreset> {
+        let body = self.get_text(path, &[], REQUEST_TIMEOUT).await?;
+        crate::zones::parse_audio_preset(&body)
+    }
+
+    /// Select an audio preset / listening mode (`POST <url>` with `{"preset":"<name>"}`).
+    pub async fn set_audio_preset(&self, url: &str, name: &str) -> Result<()> {
+        let body = format!("{{\"preset\":{}}}", json_string(name));
+        let request = self
+            .http
+            .post(self.resolve(&self.base, url)?)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .timeout(REQUEST_TIMEOUT)
+            .body(body);
+        self.send(request).await.map(drop)
+    }
+
+    /// Read paired and discovered Bluetooth audio output devices (`/BTDevices`).
+    pub async fn bluetooth_devices(
+        &self,
+        etag: Option<u32>,
+        timeout: Option<u32>,
+    ) -> Result<crate::zones::BluetoothDevices> {
+        let etag_s = etag.map(|e| e.to_string());
+        let timeout_s = timeout.map(|t| t.to_string());
+        let mut query: Vec<(&str, &str)> = Vec::new();
+        if let Some(ref t) = timeout_s {
+            query.push(("timeout", t));
+        }
+        if let Some(ref e) = etag_s {
+            query.push(("etag", e));
+        }
+        let req_timeout = timeout
+            .map(|t| Duration::from_secs(u64::from(t)).saturating_add(POLL_SLACK))
+            .unwrap_or(REQUEST_TIMEOUT);
+        let body = self.get_text("/BTDevices", &query, req_timeout).await?;
+        crate::zones::parse_bluetooth_devices(&body)
+    }
+
+    /// Trigger a Bluetooth headphones scan (`/BTDevices?refresh=1`).
+    pub async fn bluetooth_refresh(&self) -> Result<crate::zones::BluetoothDevices> {
+        let body = self
+            .get_text("/BTDevices", &[("refresh", "1")], REQUEST_TIMEOUT)
+            .await?;
+        crate::zones::parse_bluetooth_devices(&body)
+    }
+
+    /// Connect to a Bluetooth headphones device by `id`.
+    pub async fn bluetooth_connect(&self, id: &str) -> Result<crate::zones::BluetoothDevices> {
+        let body = self
+            .get_text("/BTDevices", &[("connect", id)], REQUEST_TIMEOUT)
+            .await?;
+        crate::zones::parse_bluetooth_devices(&body)
+    }
+
+    /// Disconnect the active Bluetooth headphones device.
+    pub async fn bluetooth_disconnect(&self) -> Result<crate::zones::BluetoothDevices> {
+        let body = self
+            .get_text("/BTDevices", &[("disconnect", "1")], REQUEST_TIMEOUT)
+            .await?;
+        crate::zones::parse_bluetooth_devices(&body)
+    }
+
+    /// Unpair / forget a Bluetooth headphones device by `id`.
+    pub async fn bluetooth_unpair(&self, id: &str) -> Result<crate::zones::BluetoothDevices> {
+        let body = self
+            .get_text("/BTDevices", &[("unpair", id)], REQUEST_TIMEOUT)
+            .await?;
+        crate::zones::parse_bluetooth_devices(&body)
+    }
+}
+
+/// Best-effort `filename="..."` extraction from `Content-Disposition`.
+fn extract_filename(header: &str) -> Option<String> {
+    for part in header.split(';') {
+        let part = part.trim();
+        if let Some(rest) = part
+            .strip_prefix("filename=")
+            .or_else(|| part.strip_prefix("FILENAME="))
+        {
+            let trimmed = rest.trim().trim_matches('"');
+            let clean: String = trimmed
+                .chars()
+                .filter(|c| !matches!(c, '/' | '\\' | '\0' | '\r' | '\n'))
+                .collect();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
 }
 
 /// A JSON string literal, quotes and all.
@@ -2737,7 +3306,10 @@ mod tests {
 
     #[tokio::test]
     async fn reorder_presets_refuses_non_bijective_and_zero_moves() {
-        let client = Client::new(DeviceId::new(std::net::Ipv4Addr::LOCALHOST, 11000)).unwrap();
+        let client = client_at(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            11000,
+        )));
         // Single overwrite move is not a bijection (slot 2 is overwritten without moving).
         let err = client
             .reorder_presets(1, &[crate::screen::Move { from: 1, to: 2 }])
@@ -2896,10 +3468,10 @@ mod tests {
 
     #[tokio::test]
     async fn submit_form_refuses_get_with_password_field() {
-        let client = Client::with_http(
-            DeviceId::new(std::net::Ipv4Addr::LOCALHOST, 11000),
-            http_client().unwrap(),
-        );
+        let client = client_at(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            11000,
+        )));
         let form = crate::forms::Form {
             action: "/credentials".to_owned(),
             post: false,
@@ -2927,5 +3499,227 @@ mod tests {
             matches!(err, Error::Refused(_)),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn zone_and_hardware_endpoints_send_expected_queries() {
+        let player = fake_player::Player::with_routes(vec![
+            (
+                "/AddSlave",
+                r#"<addSlave><zoneSlave id="192.0.2.11" port="11000" channelMode="right" pairSlave="true"/></addSlave>"#.to_owned(),
+            ),
+            ("/RemoveSlave", "<removed/>".to_owned()),
+            (
+                "/SlaveVolume",
+                r#"<slaveVolume min="-10.0" max="10.0" step="0.5">-1.5</slaveVolume>"#.to_owned(),
+            ),
+            ("/PlayTestSound", "<ok/>".to_owned()),
+            (
+                "/GetUnpairedSlaves",
+                r#"<unpairedSlaves><unpairedSlave brand="Bluesound" model="P130" modelName="PULSE M" version="4.16.6" mac="AA:BB:CC:DD:EE:FF" pairUrl="/AddSlave?slave=192.0.2.11&amp;port=11000&amp;pairSlave=1"/></unpairedSlaves>"#.to_owned(),
+            ),
+            ("/Volume", "<volume>40</volume>".to_owned()),
+            ("/MovePlayback", "<ok/>".to_owned()),
+            ("/ExternalSource", "<ok/>".to_owned()),
+            ("/Name", "<name>Studio</name>".to_owned()),
+            ("/SetInitialized", "<ok/>".to_owned()),
+            (
+                "/BTDevices",
+                r#"<btdevices etag="2" connecting="false"><device id="bt1" name="Headphones" paired="true" connected="true"/></btdevices>"#.to_owned(),
+            ),
+        ])
+        .await;
+        let client = client_at(player.address());
+        let slave: DeviceId = "192.0.2.11:11000".parse().unwrap();
+
+        client
+            .create_fixed_group(&crate::zones::FixedGroupSpec::StereoPair {
+                name: "Living Room".into(),
+                master_channel: crate::zones::ChannelMode::Left,
+                slave,
+            })
+            .await
+            .unwrap();
+        client.pair_subwoofer(slave).await.unwrap();
+        let unpaired = client.unpaired_slaves().await.unwrap();
+        assert_eq!(unpaired.len(), 1);
+        let paired = client
+            .pair_secondary(
+                &unpaired[0].pair_url,
+                crate::zones::ChannelMode::Left,
+                crate::zones::ChannelMode::Right,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(paired.id, slave);
+        let sv = client.set_slave_volume(Some(slave), -1.5).await.unwrap();
+        assert_eq!(sv.db, -1.5);
+        client
+            .play_test_sound(true, 20, true, Some("side_left"))
+            .await
+            .unwrap();
+        client.set_volume_with_slaves(40, true).await.unwrap();
+        client.set_mute_with_slaves(true, false).await.unwrap();
+        client.move_playback(slave).await.unwrap();
+        client.set_external_source("1").await.unwrap();
+        client.rename("Studio").await.unwrap();
+        client.set_initialized().await.unwrap();
+        let bt = client.bluetooth_devices(None, None).await.unwrap();
+        assert_eq!(bt.devices.len(), 1);
+        client.bluetooth_connect("bt1").await.unwrap();
+        client.remove_fixed_group(None, &[slave]).await.unwrap();
+
+        let asked = player.asked();
+        assert!(asked.iter().any(|u| u.starts_with("/AddSlave?")
+            && u.contains("channelMode=left")
+            && u.contains("slaveChannelMode=right")
+            && u.contains("group=Living+Room")));
+        assert!(asked.iter().any(|u| u.starts_with("/AddSlave?")
+            && u.contains("slaveChannelMode=subwoofer")
+            && u.contains("pairSlave=1")));
+        assert!(
+            asked
+                .iter()
+                .any(|u| u.starts_with("/SlaveVolume?") && u.contains("db=-1.5"))
+        );
+        assert!(asked.iter().any(|u| u.starts_with("/PlayTestSound?")
+            && u.contains("type=pinknoise")
+            && u.contains("channel=side_left")));
+        assert!(asked.iter().any(|u| u == "/Volume?level=40&tell_slaves=1"));
+        assert!(asked.iter().any(|u| u == "/Volume?mute=1&tell_slaves=0"));
+        assert!(
+            asked
+                .iter()
+                .any(|u| u == "/MovePlayback?id=192.0.2.11&port=11000")
+        );
+        assert!(asked.iter().any(|u| u == "/ExternalSource?id=1"));
+        assert!(asked.iter().any(|u| u == "/Name?set=Studio"));
+        assert!(asked.iter().any(|u| u == "/SetInitialized"));
+        assert!(asked.iter().any(|u| u == "/BTDevices?connect=bt1"));
+        assert!(
+            asked
+                .iter()
+                .any(|u| u == "/RemoveSlave?slaves=192.0.2.11&ports=11000")
+        );
+    }
+
+    #[tokio::test]
+    async fn sovi_headers_include_session_context_tz_and_optional_autofill() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = captured.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                sink.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let body = r#"<saveQueueOptions><urlPath>/SaveQueue</urlPath><playlists service="LocalMusic" create="1"/></saveQueueOptions>"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nx-sovi-ui-session-context: sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = client_at(addr);
+        assert!(!client.autofill());
+        client
+            .save_queue_options("/SaveQueueOptions")
+            .await
+            .unwrap();
+        client.set_autofill(true);
+        assert!(client.autofill());
+        client.set_credentials(Some(("admin".into(), "pass".into())));
+        let opts = client
+            .save_queue_options("/SaveQueueOptions")
+            .await
+            .unwrap();
+        assert_eq!(opts.url_path, "/SaveQueue");
+        server.await.unwrap();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let first = reqs[0].to_ascii_lowercase();
+        assert!(first.contains("x-sovi-tz:"));
+        assert!(!first.contains("x-sovi-ui-session-context:"));
+        assert!(!first.contains("x-sovi-ui-autofill:"));
+        assert!(!first.contains("authorization:"));
+
+        let second = reqs[1].to_ascii_lowercase();
+        assert!(second.contains("x-sovi-tz:"));
+        assert!(second.contains("x-sovi-ui-session-context: sess-42"));
+        assert!(second.contains("x-sovi-ui-autofill: 1"));
+        assert!(second.contains("authorization: basic "));
+    }
+
+    #[tokio::test]
+    async fn preset_volume_delete_and_setting_transfer_endpoints() {
+        let player = fake_player::Player::with_routes(vec![
+            ("/SetPreset", "<presets prid=\"9\"/>".to_owned()),
+            ("/backup", "playlist-backup-bytes".to_owned()),
+            ("/restore", "Restored".to_owned()),
+        ])
+        .await;
+        let client = client_at(player.address());
+        let preset = crate::screen::Preset {
+            name: "Morning".to_owned(),
+            url: Some("RadioParadise:/0:20".to_owned()),
+            image: None,
+            volume: Some(35),
+            shuffle: Some(true),
+        };
+        client.edit_preset(2, &preset).await.unwrap();
+        client.delete_preset(2).await.unwrap();
+        let (bytes, _) = client.download_setting("/backup").await.unwrap();
+        assert_eq!(bytes, b"playlist-backup-bytes");
+        let reply = client
+            .upload_setting("/restore", "backup.zip", b"hello")
+            .await
+            .unwrap();
+        assert_eq!(reply, "Restored");
+
+        let asked = player.asked();
+        assert!(asked.iter().any(|u| u.starts_with("/SetPreset?")
+            && u.contains("id=2")
+            && u.contains("volume=35")
+            && u.contains("shuffle=1")));
+        assert!(asked.iter().any(|u| u == "/SetPreset?id=2&delete=1"));
+    }
+
+    #[tokio::test]
+    async fn reindex_and_unauthorized_detection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let player = fake_player::Player::with_routes(vec![("/Reindex", "<ok/>".to_owned())]).await;
+        let client = client_at(player.address());
+        client.reindex().await.unwrap();
+        assert!(player.asked().iter().any(|u| u == "/Reindex"));
+
+        // Verify HTTP 401 maps to Error::is_unauthorized() == true.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"BluOS\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let auth_client = client_at(addr);
+        let err = auth_client.ui_configuration().await.unwrap_err();
+        assert!(
+            err.is_unauthorized(),
+            "expected 401 unauthorized, got {err:?}"
+        );
+        server.await.unwrap();
     }
 }

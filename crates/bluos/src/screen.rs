@@ -69,6 +69,10 @@ pub struct Screen {
     /// The player's own "you are in a mode" bar, served on every screen for as
     /// long as the mode lasts.
     pub mode_indicator: Option<ModeIndicator>,
+    /// List/grid style switcher when the screen offers one (`<styleSelector>`).
+    pub style_selector: Option<StyleSelector>,
+    /// Screen expiry policy (`<expiry seconds="..." onExpiry="..."/>`).
+    pub expiry: Option<Expiry>,
     /// What a screen about one thing says about it. An album's page opens with
     /// its cover, who made it, when, and what can be done with the whole of it.
     pub header: Option<Header>,
@@ -204,6 +208,8 @@ pub enum SectionKind {
     /// A picker — "Select Service" — where choosing an entry replaces the
     /// screen rather than pushing a new one.
     SelectorMenu,
+    /// A sort dropdown/picker (`<sortMenu>`).
+    SortMenu,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -414,8 +420,48 @@ pub enum ActionKind {
     /// A player-link the player wants confirmed before it is sent. `title`
     /// carries the question to ask.
     Confirmation,
+    /// Server-driven input form (`type="form"` with `<input>` children),
+    /// submitted as GET query parameters to `uri`.
+    Form,
+    /// External companion app / install URL (`type="app-link"`).
+    AppLink,
     #[default]
     Unknown,
+}
+
+/// One field inside an SDUI `<action type="form">`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FormInput {
+    pub name: String,
+    pub label: Option<String>,
+    pub value: Option<String>,
+    /// `text`, `password`, `email`, `number`, `url`, etc.
+    pub kind: Option<String>,
+}
+
+/// List/grid presentation toggle (`<styleSelector>`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StyleSelector {
+    pub text: Option<String>,
+    /// Typically `"list"` or `"grid"`.
+    pub kind: Option<String>,
+    pub action: Option<Action>,
+}
+
+/// What to do when a screen's `<expiry>` elapses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExpiryAction {
+    #[default]
+    Refresh,
+    RefreshWhileVisible,
+    Invalidate,
+}
+
+/// Screen lifetime metadata from `<expiry seconds="..." onExpiry="..."/>`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Expiry {
+    pub seconds: u64,
+    pub on_expiry: ExpiryAction,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -429,6 +475,12 @@ pub struct Action {
     /// What the player says will come back: `screen`, `contextMenu`, `queue`…
     pub result_type: Option<String>,
     pub service: Option<String>,
+    /// Desktop app URI for `type="app-link"`.
+    pub desktop_app: Option<String>,
+    /// Fallback install URL for `type="app-link"`.
+    pub desktop_install: Option<String>,
+    /// Form fields carried by `type="form"`.
+    pub inputs: Vec<FormInput>,
     /// Re-read the current screen once this has been sent.
     pub refresh_screen: bool,
     /// Close the current screen once this has been sent.
@@ -440,6 +492,24 @@ pub struct Action {
 }
 
 impl Action {
+    /// Build a GET URI for an SDUI `type="form"` action with percent-encoded
+    /// query parameters appended to `self.uri`.
+    pub fn build_form_uri(&self, values: &[(String, String)]) -> Option<String> {
+        let base = self.uri.as_deref().filter(|u| !u.is_empty())?;
+        let mut out = base.to_owned();
+        let mut sep = if out.contains('?') { '&' } else { '?' };
+        for (name, value) in values {
+            if name.is_empty() {
+                continue;
+            }
+            out.push(sep);
+            sep = '&';
+            out.push_str(&utf8_percent_encode(name, QUERY_VALUE).to_string());
+            out.push('=');
+            out.push_str(&utf8_percent_encode(value, QUERY_VALUE).to_string());
+        }
+        Some(out)
+    }
     /// A deep link's target, with the leading marker stripped.
     ///
     /// These are the official app's own routes — `/settings`, `/edit-queue`,
@@ -576,10 +646,24 @@ enum Ctx {
     /// inside it — the field stays `Some` for the rest of the document either
     /// way, and ownership has to follow what is open, not what has been seen.
     ModeIndicator,
+    /// `<styleSelector>` element holding a single `<action>`.
+    StyleSelector,
     /// The request for the next page of a long list, whose text is the uri.
     NextLink,
     /// Anything unrecognized, so its end tag pops the right thing.
     Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionOwner {
+    Button,
+    MenuAction,
+    StyleSelector,
+    ItemAction,
+    ItemPlayAction,
+    ItemContextMenu,
+    SectionAction,
+    Discard,
 }
 
 /// Read a `<screen>` document.
@@ -623,6 +707,7 @@ fn parse_with_limits(xml: &str, limits: ParseLimits) -> Result<Screen> {
     let mut item: Option<Item> = None;
     let mut menu_action: Option<MenuAction> = None;
     let mut button: Option<Button> = None;
+    let mut pending_action: Option<(ActionOwner, Action)> = None;
     let mut seen_screen = false;
     // How many of `screen.sections` are known to have `paged` clear.
     let mut unpaged = 0;
@@ -643,6 +728,7 @@ fn parse_with_limits(xml: &str, limits: ParseLimits) -> Result<Screen> {
                     &mut item,
                     &mut menu_action,
                     &mut button,
+                    &mut pending_action,
                     &mut seen_screen,
                     &mut unpaged,
                     &mut counts,
@@ -661,6 +747,7 @@ fn parse_with_limits(xml: &str, limits: ParseLimits) -> Result<Screen> {
                     &mut item,
                     &mut menu_action,
                     &mut button,
+                    &mut pending_action,
                     &mut seen_screen,
                     &mut unpaged,
                     &mut counts,
@@ -674,6 +761,7 @@ fn parse_with_limits(xml: &str, limits: ParseLimits) -> Result<Screen> {
                     &mut item,
                     &mut menu_action,
                     &mut button,
+                    &mut pending_action,
                 );
             }
             Ok(Event::End(e)) => {
@@ -687,6 +775,7 @@ fn parse_with_limits(xml: &str, limits: ParseLimits) -> Result<Screen> {
                     &mut item,
                     &mut menu_action,
                     &mut button,
+                    &mut pending_action,
                 );
             }
             // The only element whose text matters: the request for the next
@@ -781,6 +870,7 @@ fn start(
     item: &mut Option<Item>,
     menu_action: &mut Option<MenuAction>,
     button: &mut Option<Button>,
+    pending_action: &mut Option<(ActionOwner, Action)>,
     seen_screen: &mut bool,
     unpaged: &mut usize,
     counts: &mut ParseCounts,
@@ -844,6 +934,33 @@ fn start(
             stack.push(Ctx::ModeIndicator);
         }
 
+        "styleSelector" => {
+            let mut a = attributes(e);
+            screen.style_selector = Some(StyleSelector {
+                text: a.remove("text"),
+                kind: a.remove("type"),
+                action: None,
+            });
+            stack.push(Ctx::StyleSelector);
+        }
+
+        "expiry" => {
+            let mut a = attributes(e);
+            if let Some(seconds) = a
+                .remove("seconds")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&s| s > 0)
+            {
+                let on_expiry = match a.remove("onExpiry").as_deref() {
+                    Some("refreshWhileVisible") => ExpiryAction::RefreshWhileVisible,
+                    Some("invalidate") => ExpiryAction::Invalidate,
+                    _ => ExpiryAction::Refresh,
+                };
+                screen.expiry = Some(Expiry { seconds, on_expiry });
+            }
+            stack.push(Ctx::Other);
+        }
+
         "refreshOnStatusChange" => {
             if screen.refresh_on.len() >= limits.refresh_on {
                 return Err(Error::Screen(format!(
@@ -884,7 +1001,7 @@ fn start(
             stack.push(Ctx::Header);
         }
 
-        "row" | "selectorMenu" => {
+        "row" | "selectorMenu" | "sortMenu" => {
             close_loose(stack, screen, section, counts, limits)?;
             if counts.sections >= limits.sections {
                 return Err(Error::Screen(format!(
@@ -894,17 +1011,29 @@ fn start(
             }
             counts.sections += 1;
             let mut a = attributes(e);
+            let kind = match name {
+                "row" => SectionKind::Row,
+                "sortMenu" => SectionKind::SortMenu,
+                _ => SectionKind::SelectorMenu,
+            };
+            let replace_raw = a.remove("replaceScreen");
+            let replace_screen = if name == "sortMenu" {
+                replace_raw
+                    .as_deref()
+                    .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            } else {
+                flag(replace_raw)
+            };
             *section = Some(Section {
-                kind: if name == "row" {
-                    SectionKind::Row
-                } else {
-                    SectionKind::SelectorMenu
-                },
+                kind,
                 id: a.remove("id"),
-                title: a.remove("title").or_else(|| a.remove("menuTitle")),
+                title: a
+                    .remove("title")
+                    .or_else(|| a.remove("menuTitle"))
+                    .or_else(|| a.remove("text")),
                 scrollable: flag(a.remove("scrollable")),
                 no_reorder: flag(a.remove("noReorder")),
-                replace_screen: flag(a.remove("replaceScreen")),
+                replace_screen,
                 ..Default::default()
             });
             stack.push(Ctx::Section);
@@ -1016,33 +1145,45 @@ fn start(
 
         "action" | "playAction" | "contextMenu" => {
             let built = action(name, attributes(e));
-            // Whoever opened most recently owns it.
-            match stack.last() {
-                Some(Ctx::Button) => {
-                    if let Some(button) = button {
-                        button.action = Some(built);
-                    }
-                }
-                Some(Ctx::MenuAction) => {
-                    if let Some(menu_action) = menu_action {
-                        menu_action.action = Some(built);
-                    }
-                }
+            // Whoever opened most recently owns it. Held in `pending_action`
+            // until closing so nested `<input>` children on `type="form"` can
+            // attach cleanly.
+            let owner = match stack.last() {
+                Some(Ctx::Button) => ActionOwner::Button,
+                Some(Ctx::MenuAction) => ActionOwner::MenuAction,
+                Some(Ctx::StyleSelector) => ActionOwner::StyleSelector,
                 _ => {
-                    if let Some(item) = item {
+                    if item.is_some() {
                         match name {
-                            "playAction" => item.play_action = Some(built),
-                            "contextMenu" => item.context_menu = Some(built),
-                            _ => item.action = Some(built),
+                            "playAction" => ActionOwner::ItemPlayAction,
+                            "contextMenu" => ActionOwner::ItemContextMenu,
+                            _ => ActionOwner::ItemAction,
                         }
-                    // No item open, so it belongs to the section: an empty row
-                    // whose action is the whole of its content.
-                    } else if let Some(section) = section {
-                        section.action = Some(built);
+                    } else if section.is_some() {
+                        ActionOwner::SectionAction
+                    } else {
+                        ActionOwner::Discard
                     }
                 }
-            }
+            };
+            *pending_action = Some((owner, built));
             stack.push(Ctx::Action);
+        }
+
+        "input" if stack.last() == Some(&Ctx::Action) => {
+            let mut a = attributes(e);
+            if let Some((_, act)) = pending_action.as_mut()
+                && act.inputs.len() < 64
+                && let Some(field_name) = a.remove("name").filter(|n| !n.is_empty())
+            {
+                act.inputs.push(FormInput {
+                    name: field_name,
+                    label: a.remove("label"),
+                    value: a.remove("value"),
+                    kind: a.remove("type"),
+                });
+            }
+            stack.push(Ctx::Other);
         }
 
         "nowPlayingMatch" => {
@@ -1123,6 +1264,7 @@ fn start(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn end(
     name: &str,
     stack: &mut Vec<Ctx>,
@@ -1131,10 +1273,53 @@ fn end(
     item: &mut Option<Item>,
     menu_action: &mut Option<MenuAction>,
     button: &mut Option<Button>,
+    pending_action: &mut Option<(ActionOwner, Action)>,
 ) {
     let ctx = stack.pop();
 
     match ctx {
+        Some(Ctx::Action) => {
+            if let Some((owner, built)) = pending_action.take() {
+                match owner {
+                    ActionOwner::Button => {
+                        if let Some(button) = button.as_mut() {
+                            button.action = Some(built);
+                        }
+                    }
+                    ActionOwner::MenuAction => {
+                        if let Some(menu_action) = menu_action.as_mut() {
+                            menu_action.action = Some(built);
+                        }
+                    }
+                    ActionOwner::StyleSelector => {
+                        if let Some(style) = screen.style_selector.as_mut() {
+                            style.action = Some(built);
+                        }
+                    }
+                    ActionOwner::ItemAction => {
+                        if let Some(item) = item.as_mut() {
+                            item.action = Some(built);
+                        }
+                    }
+                    ActionOwner::ItemPlayAction => {
+                        if let Some(item) = item.as_mut() {
+                            item.play_action = Some(built);
+                        }
+                    }
+                    ActionOwner::ItemContextMenu => {
+                        if let Some(item) = item.as_mut() {
+                            item.context_menu = Some(built);
+                        }
+                    }
+                    ActionOwner::SectionAction => {
+                        if let Some(section) = section.as_mut() {
+                            section.action = Some(built);
+                        }
+                    }
+                    ActionOwner::Discard => {}
+                }
+            }
+        }
         Some(Ctx::Item) => {
             if let Some(done) = item.take() {
                 section
@@ -1264,6 +1449,8 @@ pub(crate) fn action(element: &str, mut a: BTreeMap<String, String>) -> Action {
         // first. Clearing the queue arrives this way once a client declares a
         // new enough schema, with the question to put to the user in `title`.
         "confirmation" => ActionKind::Confirmation,
+        "form" => ActionKind::Form,
+        "app-link" => ActionKind::AppLink,
         // A <contextMenu> with no type is still a context browse.
         "" if element == "contextMenu" => ActionKind::ContextBrowse,
         _ => ActionKind::Unknown,
@@ -1277,6 +1464,9 @@ pub(crate) fn action(element: &str, mut a: BTreeMap<String, String>) -> Action {
         title: a.remove("title"),
         result_type: a.remove("resultType"),
         service: a.remove("service"),
+        desktop_app: a.remove("desktopApp"),
+        desktop_install: a.remove("desktopInstall"),
+        inputs: Vec::new(),
         refresh_screen: flag(a.remove("refreshScreen")),
         close_screen: flag(a.remove("closeScreen")),
         notification: a.remove("notification"),
@@ -1507,6 +1697,16 @@ pub fn preset_to_save(uri: &str) -> Option<Preset> {
             "name" => found.name = decoded.into_owned(),
             "url" => found.url = Some(decoded.into_owned()),
             "image" => found.image = Some(decoded.into_owned()),
+            "volume" => {
+                found.volume = decoded
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|&v| (0..=100).contains(&v))
+                    .map(|v| v as u8);
+            }
+            "shuffle" => {
+                found.shuffle = Some(matches!(decoded.as_ref(), "1" | "true"));
+            }
             _ => {}
         }
     }
@@ -1626,6 +1826,10 @@ pub struct Preset {
     /// Carried, never built.
     pub url: Option<String>,
     pub image: Option<String>,
+    /// Optional recall volume (0..=100).
+    pub volume: Option<u8>,
+    /// Optional shuffle toggle when recalling the preset.
+    pub shuffle: Option<bool>,
 }
 
 /// The request for the next page of a list that counts rather than points.
@@ -3387,6 +3591,77 @@ mod tests {
                 Move { from: 1, to: 2 },
                 Move { from: 2, to: 3 },
             ]
+        );
+    }
+
+    #[test]
+    fn parses_form_action_app_link_style_selector_sort_menu_and_expiry() {
+        let doc = r#"<screen screenTitle="Albums">
+            <expiry seconds="120" onExpiry="refreshWhileVisible"/>
+            <styleSelector type="grid" text="Grid view">
+                <action type="browse" URI="/ui/Albums?style=grid"/>
+            </styleSelector>
+            <sortMenu menuTitle="Sort" text="Sort by" replaceScreen="true">
+                <item title="Title" selected="true"><action type="browse" URI="/ui/Albums?sort=title"/></item>
+                <item title="Year"><action type="browse" URI="/ui/Albums?sort=year"/></item>
+            </sortMenu>
+            <list>
+                <item title="Sign in">
+                    <action type="form" URI="/ui/Login?service=Foo" title="Sign in to Foo">
+                        <input name="email" label="Email" value="a@b.invalid" type="email"/>
+                        <input name="pass" label="Password" type="password"/>
+                    </action>
+                </item>
+                <item title="Open Spotify">
+                    <action type="app-link" desktopApp="spotify:open" desktopInstall="https://www.spotify.com/download" title="Spotify"/>
+                </item>
+            </list>
+        </screen>"#;
+        let screen = parse(doc).expect("parses");
+        let exp = screen.expiry.expect("expiry");
+        assert_eq!(exp.seconds, 120);
+        assert_eq!(exp.on_expiry, ExpiryAction::RefreshWhileVisible);
+
+        let style = screen.style_selector.as_ref().expect("styleSelector");
+        assert_eq!(style.kind.as_deref(), Some("grid"));
+        assert_eq!(style.text.as_deref(), Some("Grid view"));
+        assert_eq!(
+            style.action.as_ref().and_then(|a| a.uri.as_deref()),
+            Some("/ui/Albums?style=grid")
+        );
+
+        assert_eq!(screen.sections[0].kind, SectionKind::SortMenu);
+        assert!(screen.sections[0].replace_screen);
+        assert_eq!(screen.sections[0].items.len(), 2);
+
+        let form_act = screen.sections[1].items[0]
+            .action
+            .as_ref()
+            .expect("form action");
+        assert_eq!(form_act.kind, ActionKind::Form);
+        assert_eq!(form_act.inputs.len(), 2);
+        assert_eq!(form_act.inputs[0].name, "email");
+        assert_eq!(form_act.inputs[1].kind.as_deref(), Some("password"));
+        let built = form_act
+            .build_form_uri(&[
+                ("email".into(), "u@e.invalid".into()),
+                ("note".into(), "a & b".into()),
+            ])
+            .unwrap();
+        assert_eq!(
+            built,
+            "/ui/Login?service=Foo&email=u@e.invalid&note=a%20%26%20b"
+        );
+
+        let app_act = screen.sections[1].items[1]
+            .action
+            .as_ref()
+            .expect("app-link action");
+        assert_eq!(app_act.kind, ActionKind::AppLink);
+        assert_eq!(app_act.desktop_app.as_deref(), Some("spotify:open"));
+        assert_eq!(
+            app_act.desktop_install.as_deref(),
+            Some("https://www.spotify.com/download")
         );
     }
 }

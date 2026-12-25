@@ -460,6 +460,7 @@ async fn browse(device: DeviceId, path: Option<String>) -> Result<()> {
             match section.kind {
                 bluos::screen::SectionKind::Row => " (row)",
                 bluos::screen::SectionKind::SelectorMenu => " (picker)",
+                bluos::screen::SectionKind::SortMenu => " (sort)",
                 bluos::screen::SectionKind::List => "",
             }
         );
@@ -501,6 +502,8 @@ fn target(action: Option<&bluos::Action>) -> String {
         Add => format!("add {where_to}"),
         Reorder => "reorder".to_owned(),
         Confirmation => format!("play {where_to} (after asking)"),
+        Form => format!("(form {where_to})"),
+        AppLink => format!("(app-link {where_to})"),
         Unknown => format!("(unknown action {where_to})"),
     }
 }
