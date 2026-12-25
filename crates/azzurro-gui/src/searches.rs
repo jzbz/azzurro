@@ -123,8 +123,14 @@ pub fn load() -> Vec<String> {
 /// Failure is logged and swallowed, for the same reason as the players file:
 /// not being able to remember a search is a smaller problem than refusing to
 /// run.
+#[cfg(not(test))]
 pub fn save(searches: &[String]) {
     STORE.save(body(searches));
+}
+
+#[cfg(test)]
+pub fn save(searches: &[String]) {
+    let _ = body(searches);
 }
 
 /// Write whatever is left, here and now. For the way out.

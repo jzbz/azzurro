@@ -584,6 +584,36 @@ enum Ctx {
 
 /// Read a `<screen>` document.
 pub fn parse(xml: &str) -> Result<Screen> {
+    parse_with_limits(xml, ParseLimits::DEFAULT)
+}
+
+#[derive(Clone, Copy)]
+struct ParseLimits {
+    items: usize,
+    sections: usize,
+    buttons: usize,
+    index: usize,
+    menu_actions: usize,
+    refresh_on: usize,
+}
+
+impl ParseLimits {
+    /// Parse-time element ceilings for a single `<screen>` document.
+    ///
+    /// The transport caps raw XML at 4 MiB, which still fits hundreds of thousands
+    /// of empty `<item/>` elements (~7 bytes each). Refusing pathological counts
+    /// here bounds memory for every caller of [`parse`], not just the GUI.
+    const DEFAULT: Self = Self {
+        items: 50_000,
+        sections: 5_000,
+        buttons: 512,
+        index: 5_000,
+        menu_actions: 512,
+        refresh_on: 256,
+    };
+}
+
+fn parse_with_limits(xml: &str, limits: ParseLimits) -> Result<Screen> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
@@ -596,6 +626,7 @@ pub fn parse(xml: &str) -> Result<Screen> {
     let mut seen_screen = false;
     // How many of `screen.sections` are known to have `paged` clear.
     let mut unpaged = 0;
+    let mut counts = ParseCounts::default();
 
     loop {
         match reader.read_event() {
@@ -614,6 +645,8 @@ pub fn parse(xml: &str) -> Result<Screen> {
                     &mut button,
                     &mut seen_screen,
                     &mut unpaged,
+                    &mut counts,
+                    limits,
                 )?;
             }
             Ok(Event::Empty(e)) => {
@@ -630,6 +663,8 @@ pub fn parse(xml: &str) -> Result<Screen> {
                     &mut button,
                     &mut seen_screen,
                     &mut unpaged,
+                    &mut counts,
+                    limits,
                 )?;
                 end(
                     name,
@@ -698,6 +733,12 @@ pub fn parse(xml: &str) -> Result<Screen> {
     if let Some(section) = section.take()
         && !section.items.is_empty()
     {
+        if screen.sections.len() >= limits.sections {
+            return Err(Error::Screen(format!(
+                "screen has more than {} sections",
+                limits.sections
+            )));
+        }
         screen.sections.push(section);
     }
     Ok(screen)
@@ -707,6 +748,14 @@ pub fn parse(xml: &str) -> Result<Screen> {
 /// far past that, and refusing past it keeps a hostile document from making
 /// the stack, which several tags search, as long as the document.
 const MAX_DEPTH: usize = 64;
+
+#[derive(Default)]
+struct ParseCounts {
+    items: usize,
+    sections: usize,
+    buttons: usize,
+    menu_actions: usize,
+}
 
 const ITEM_ELEMENTS: &[(&str, ItemKind)] = &[
     ("item", ItemKind::Item),
@@ -734,6 +783,8 @@ fn start(
     button: &mut Option<Button>,
     seen_screen: &mut bool,
     unpaged: &mut usize,
+    counts: &mut ParseCounts,
+    limits: ParseLimits,
 ) -> Result<()> {
     // Real screens nest half a dozen deep. Without a ceiling a document can
     // open hundreds of thousands of elements the parser does not model, and
@@ -743,7 +794,6 @@ fn start(
             "screen nested more than {MAX_DEPTH} deep"
         )));
     }
-    let mut a = attributes(e);
 
     match name {
         // `contextMenu` is two different things depending on where it sits: a
@@ -754,6 +804,7 @@ fn start(
         // now-playing matches, and a row of buttons — so it parses as a screen
         // and only its own attributes need lifting.
         "screen" | "contextMenu" | "queue" if stack.is_empty() => {
+            let mut a = attributes(e);
             *seen_screen = true;
             screen.is_context_menu = name == "contextMenu";
             if name == "queue" {
@@ -784,6 +835,7 @@ fn start(
         // end up in the document's own button row — they close with no item and
         // no section open, which is where the queue's Save and Clear live.
         "modeIndicator" => {
+            let mut a = attributes(e);
             screen.mode_indicator = Some(ModeIndicator {
                 text: a.remove("text"),
                 icon: a.remove("icon"),
@@ -793,6 +845,13 @@ fn start(
         }
 
         "refreshOnStatusChange" => {
+            if screen.refresh_on.len() >= limits.refresh_on {
+                return Err(Error::Screen(format!(
+                    "screen has more than {} refresh triggers",
+                    limits.refresh_on
+                )));
+            }
+            let mut a = attributes(e);
             if let (Some(key), Some(value)) = (a.remove("key"), a.remove("value")) {
                 screen.refresh_on.push((key, value));
             }
@@ -814,6 +873,7 @@ fn start(
         }
 
         "header" => {
+            let mut a = attributes(e);
             screen.header = Some(Header {
                 image: a.remove("image"),
                 title: a.remove("title"),
@@ -825,7 +885,15 @@ fn start(
         }
 
         "row" | "selectorMenu" => {
-            close_loose(stack, screen, section);
+            close_loose(stack, screen, section, counts, limits)?;
+            if counts.sections >= limits.sections {
+                return Err(Error::Screen(format!(
+                    "screen has more than {} sections",
+                    limits.sections
+                )));
+            }
+            counts.sections += 1;
+            let mut a = attributes(e);
             *section = Some(Section {
                 kind: if name == "row" {
                     SectionKind::Row
@@ -852,6 +920,7 @@ fn start(
         // thirty of four hundred and forty-eight, and a cursor pointing at a
         // page nothing would read.
         "list" => {
+            let mut a = attributes(e);
             if stack.is_empty() {
                 *seen_screen = true;
             }
@@ -871,7 +940,14 @@ fn start(
             if in_any_section(stack) {
                 stack.push(Ctx::NestedList);
             } else {
-                close_loose(stack, screen, section);
+                close_loose(stack, screen, section, counts, limits)?;
+                if counts.sections >= limits.sections {
+                    return Err(Error::Screen(format!(
+                        "screen has more than {} sections",
+                        limits.sections
+                    )));
+                }
+                counts.sections += 1;
                 *section = Some(Section {
                     kind: SectionKind::List,
                     id: a.remove("id"),
@@ -898,6 +974,14 @@ fn start(
         }
 
         "menuAction" => {
+            if counts.menu_actions >= limits.menu_actions {
+                return Err(Error::Screen(format!(
+                    "screen has more than {} menu actions",
+                    limits.menu_actions
+                )));
+            }
+            counts.menu_actions += 1;
+            let mut a = attributes(e);
             *menu_action = Some(MenuAction {
                 text: a.remove("text"),
                 kind: a.remove("type"),
@@ -907,6 +991,14 @@ fn start(
         }
 
         "button" => {
+            if counts.buttons >= limits.buttons {
+                return Err(Error::Screen(format!(
+                    "screen has more than {} buttons",
+                    limits.buttons
+                )));
+            }
+            counts.buttons += 1;
+            let mut a = attributes(e);
             *button = Some(Button {
                 text: a.remove("text"),
                 icon: a.remove("icon"),
@@ -923,7 +1015,7 @@ fn start(
         }
 
         "action" | "playAction" | "contextMenu" => {
-            let built = action(name, a);
+            let built = action(name, attributes(e));
             // Whoever opened most recently owns it.
             match stack.last() {
                 Some(Ctx::Button) => {
@@ -954,6 +1046,7 @@ fn start(
         }
 
         "nowPlayingMatch" => {
+            let mut a = attributes(e);
             if let (Some(key), Some(value)) = (a.remove("key"), a.remove("value"))
                 && let Some(item) = item
             {
@@ -964,6 +1057,13 @@ fn start(
 
         _ => {
             if stack.last() == Some(&Ctx::Index) {
+                if screen.index.len() >= limits.index {
+                    return Err(Error::Screen(format!(
+                        "screen has more than {} index entries",
+                        limits.index
+                    )));
+                }
+                let mut a = attributes(e);
                 // Not a row — a place in the list. Kept rather than discarded:
                 // this is the alphabet a long list is navigated by, and the
                 // player has already worked out where each letter starts.
@@ -975,6 +1075,14 @@ fn start(
                 }
                 stack.push(Ctx::Other);
             } else if let Some((_, kind)) = ITEM_ELEMENTS.iter().find(|(n, _)| *n == name) {
+                if counts.items >= limits.items {
+                    return Err(Error::Screen(format!(
+                        "screen has more than {} items",
+                        limits.items
+                    )));
+                }
+                counts.items += 1;
+                let mut a = attributes(e);
                 // A search box is the one item whose action lives on the
                 // element itself, so it has to be lifted out before the rest of
                 // the attributes are swept into `extra`.
@@ -1115,15 +1223,29 @@ fn in_any_section(stack: &[Ctx]) -> bool {
 /// used to overwrite it: a search screen that puts its box first and a shelf
 /// of recent searches after it lost the box, and searching then found nowhere
 /// to put the query.
-fn close_loose(stack: &[Ctx], screen: &mut Screen, section: &mut Option<Section>) {
+fn close_loose(
+    stack: &[Ctx],
+    screen: &mut Screen,
+    section: &mut Option<Section>,
+    counts: &mut ParseCounts,
+    limits: ParseLimits,
+) -> Result<()> {
     if in_any_section(stack) {
-        return;
+        return Ok(());
     }
     if let Some(loose) = section.take()
         && !loose.items.is_empty()
     {
+        if counts.sections >= limits.sections {
+            return Err(Error::Screen(format!(
+                "screen has more than {} sections",
+                limits.sections
+            )));
+        }
+        counts.sections += 1;
         screen.sections.push(loose);
     }
+    Ok(())
 }
 
 pub(crate) fn action(element: &str, mut a: BTreeMap<String, String>) -> Action {
@@ -1183,17 +1305,16 @@ pub fn appending(uri: &str) -> Option<String> {
     let mut wrapped = false;
 
     for pair in query.split('&') {
-        match pair.split_once('=') {
-            Some(("u", encoded)) => {
-                wrapped = true;
-                if let Some(inner) = strip_playnow_from_encoded_add(encoded) {
-                    changed = true;
-                    parts.push(format!("u={inner}"));
-                } else {
-                    parts.push(pair.to_owned());
-                }
+        if !wrapped && let Some(encoded) = pair.strip_prefix("u=") {
+            wrapped = true;
+            if let Some(inner) = strip_playnow_from_encoded_add(encoded) {
+                changed = true;
+                parts.push(format!("u={inner}"));
+            } else {
+                parts.push(pair.to_owned());
             }
-            _ => parts.push(pair.to_owned()),
+        } else {
+            parts.push(pair.to_owned());
         }
     }
 
@@ -1230,21 +1351,26 @@ pub fn appending(uri: &str) -> Option<String> {
 
 /// Remove `playnow=1` query parameters from a percent-encoded `/Add?...`
 /// command carried in `u=`, preserving every other encoded parameter verbatim.
+///
+/// Matches [`starts_playing`]: the first `?` (raw or percent-encoded) divides
+/// path from query, `&` inside `u=` can only appear percent-encoded as `%26`
+/// because raw `&` already ended the outer query parameter, and any single
+/// query pair that decodes to `playnow=1` is removed regardless of which of
+/// its characters were percent-encoded.
 fn strip_playnow_from_encoded_add(encoded: &str) -> Option<String> {
-    let (enc_path, sep, enc_query) = if let Some((p, q)) = encoded.split_once("%3F") {
-        (p, "%3F", q)
-    } else if let Some((p, q)) = encoded.split_once("%3f") {
-        (p, "%3f", q)
-    } else {
-        return None;
-    };
+    let (at, sep) = ["?", "%3F", "%3f"]
+        .into_iter()
+        .filter_map(|s| encoded.find(s).map(|idx| (idx, s)))
+        .min_by_key(|(idx, _)| *idx)?;
+    let enc_path = &encoded[..at];
+    let enc_query = &encoded[at + sep.len()..];
     if percent_encoding::percent_decode_str(enc_path).decode_utf8_lossy() != "/Add" {
         return None;
     }
     let mut kept: Vec<&str> = Vec::new();
     let mut dropped = false;
     for pair in enc_query.split("%26") {
-        if pair.eq_ignore_ascii_case("playnow%3D1") {
+        if percent_encoding::percent_decode_str(pair).decode_utf8_lossy() == "playnow=1" {
             dropped = true;
         } else {
             kept.push(pair);
@@ -1304,38 +1430,6 @@ fn is_play_command(command: &str) -> bool {
         "/Add" => query.split('&').any(|pair| pair == "playnow=1"),
         _ => false,
     }
-}
-
-/// Strip `playnow=1` from a query, however many times it is encoded.
-///
-/// The wrapper's `u` is encoded once, so its separators read as `%3D` and
-/// `%26`; the same query unwrapped uses `=` and `&`. Both spellings are
-/// handled rather than decoding and re-encoding, which would rewrite every
-/// other parameter on the way through and risk changing a file name.
-///
-/// `%3D` is matched in either case, since [`starts_playing`] decodes either
-/// and a lowercase one left behind would play the track Queue Builder Mode
-/// was meant to append. `%26` has no letter in it to differ by.
-#[cfg(test)]
-fn without_playnow(query: &str) -> (String, bool) {
-    const PATTERNS: &[&str] = &[
-        "playnow%3D1%26",
-        "playnow%3d1%26",
-        "%26playnow%3D1",
-        "%26playnow%3d1",
-        "playnow=1&",
-        "&playnow=1",
-    ];
-    let mut out = String::with_capacity(query.len());
-    let mut dropped = false;
-    for c in query.chars() {
-        out.push(c);
-        while let Some(pattern) = PATTERNS.iter().find(|p| out.ends_with(**p)) {
-            out.truncate(out.len() - pattern.len());
-            dropped = true;
-        }
-    }
-    (out, dropped)
 }
 
 /// `/ui/Configuration` — which screens this player offers.
@@ -2140,69 +2234,74 @@ mod tests {
 
     #[test]
     fn playnow_comes_out_whole_and_only_playnow() {
-        let strip = |q: &str| without_playnow(q);
+        assert_eq!(
+            appending("/Add?cmd=x&playnow=1&id=3").as_deref(),
+            Some("/Add?cmd=x&id=3")
+        );
+        assert_eq!(
+            appending("/Add?cmd=x&playnow=1").as_deref(),
+            Some("/Add?cmd=x")
+        );
+        assert_eq!(
+            appending("/ui/prf?u=%2FAdd%3Fcmd%3Dx%26playnow%3D1%26id%3D3").as_deref(),
+            Some("/ui/prf?u=%2FAdd%3Fcmd%3Dx%26id%3D3")
+        );
 
         assert_eq!(
-            strip("cmd=x&playnow=1&id=3"),
-            ("cmd=x&id=3".to_owned(), true)
-        );
-        assert_eq!(strip("cmd=x&playnow=1"), ("cmd=x".to_owned(), true));
-        assert_eq!(
-            strip("cmd%3Dx%26playnow%3D1%26id%3D3"),
-            ("cmd%3Dx%26id%3D3".to_owned(), true)
-        );
-
-        assert_eq!(
-            strip("cmd=x&id=3"),
-            ("cmd=x&id=3".to_owned(), false),
-            "nothing to drop leaves the query and the flag alone"
+            appending("/Add?cmd=x&id=3"),
+            None,
+            "nothing to drop leaves the query alone"
         );
         assert_eq!(
-            strip("cmd=playnowish&id=3"),
-            ("cmd=playnowish&id=3".to_owned(), false),
+            appending("/Add?cmd=playnowish&id=3"),
+            None,
             "and it does not match inside a longer word"
         );
 
-        // Removing one occurrence can join its neighbors into another, which
-        // a single pass would leave behind.
+        // Repeated occurrences all come out.
         assert_eq!(
-            strip("aplaynplaynow=1&ow=1&b"),
-            ("ab".to_owned(), true),
-            "a match created by an earlier removal is removed too"
+            appending("/Add?a=1&playnow=1&playnow=1&b=2").as_deref(),
+            Some("/Add?a=1&b=2")
         );
 
-        // Both come out: the `playnow=1&` pass takes the first, and the
-        // `&playnow=1` pass that follows takes what it left.
-        assert_eq!(
-            strip("a&playnow=1&playnow=1b"),
-            ("ab".to_owned(), true),
-            "repeated occurrences all come out"
-        );
+        // `starts_playing` decodes `%3d`, literal `?`, literal `=`, and
+        // percent-encoded parameter letters as readily as `%3F`/`%3D`.
+        for uri in [
+            "/ui/prf?u=%2FAdd%3Fcmd%3Dx%26playnow%3d1%26id%3D3",
+            "/ui/prf?u=%2FAdd%3fcmd%3Dx%26playnow%3d1",
+            "/ui/prf?u=/Add?playnow=1%26id=3",
+            "/ui/prf?u=%2FAdd%3F%70laynow%3D1%26id%3D3",
+            "/ui/prf?u=%2FAdd%3Fplaynow=1%26file=%252Fx.flac",
+        ] {
+            assert!(starts_playing(uri), "expected starts_playing on {uri}");
+            let rewritten = appending(uri).unwrap_or_else(|| panic!("expected rewrite for {uri}"));
+            assert!(
+                !starts_playing(&rewritten),
+                "rewritten URI still plays: {rewritten}"
+            );
+        }
 
-        // `starts_playing` decodes `%3d` as readily as `%3D`, so a lowercase
-        // one left in would still play.
-        assert_eq!(
-            strip("cmd%3Dx%26playnow%3d1%26id%3D3"),
-            ("cmd%3Dx%26id%3D3".to_owned(), true)
-        );
-        assert_eq!(strip("cmd%3Dx%26playnow%3d1"), ("cmd%3Dx".to_owned(), true));
+        // Only the first `u=` parameter governs `starts_playing`, so `appending`
+        // agrees with it and does not claim a rewrite on a trailing duplicate.
+        let dup_u =
+            "/ui/prf?u=%2FPlay%3Furl%3Dhttp%253A%252F%252Fexample.invalid&u=%2FAdd%3Fplaynow%3D1";
+        assert_eq!(appending(dup_u), None);
     }
 
-    /// Nested so that every removal makes the next match: settling by
-    /// repeated whole-string replaces took a pass per level, which at the
-    /// size of a document the client accepts was hundreds of thousands of
-    /// passes over megabytes.
+    /// Many repeated `playnow=1` parameters must still strip in linear time.
     #[test]
-    fn deeply_nested_playnow_comes_out_in_one_pass() {
-        let levels = 200_000;
-        let mut query = String::from("a");
-        query.push_str(&"playn".repeat(levels));
-        query.push_str("playnow=1&");
-        query.push_str(&"ow=1&".repeat(levels));
-        query.push('b');
+    fn many_playnow_params_come_out_in_linear_time() {
+        let mut uri = String::from("/ui/prf?u=%2FAdd%3Fa%3D1");
+        for _ in 0..50_000 {
+            uri.push_str("%26playnow%3D1");
+        }
+        uri.push_str("%26b%3D2");
 
         let started = std::time::Instant::now();
-        assert_eq!(without_playnow(&query), ("ab".to_owned(), true));
+        assert_eq!(
+            appending(&uri).as_deref(),
+            Some("/ui/prf?u=%2FAdd%3Fa%3D1%26b%3D2")
+        );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "took {:?}",
@@ -2743,25 +2842,26 @@ mod tests {
         assert_eq!(config.uri("queue"), Some("/ui/Queue"));
         assert_eq!(config.uri("nonesuch"), None);
     }
-    /// `/ui/queueItemCM?id=0` from a real Bluesound Powernode. Every row labels
-    /// itself with `text` and none of them carry a `title`, which is the whole
-    /// point of this fixture.
+    /// `/ui/queueItemCM?id=0` shaped like a real Bluesound Powernode response,
+    /// with the address and track replaced by synthetic values. Every row
+    /// labels itself with `text` and none of them carry a `title`, which is
+    /// the whole point of this fixture.
     const QUEUE_ITEM_MENU: &str = r##"<?xml version="1.0" encoding="UTF-8"?>
-<contextMenu image="/Artwork?service=LocalMusic&amp;artist=21+Savage&amp;album=Gang+Shit" subTitle="21 Savage • Gang Shit" title="Gang Shit" version="1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="screen.xsd">
+<contextMenu image="/Artwork?service=LocalMusic&amp;artist=A+Band&amp;album=A+Record" subTitle="A Band • A Record" title="A Song" version="1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="screen.xsd">
   <item icon="/images/ui/cm_favourite_add.png" text="Favourite">
-    <action type="player-link" URI="/ui/prf?cgsc=1&amp;u=%2FAddFavourite%3Ffn%3D%252Fvar%252Fmnt%252F192.168.1.100-mediamusic%252Fplaylist%252F21%2BSavage%2B-%2BGang%2BShit.flac%26service%3DLocalMusic" refreshScreen="true" haptic="true" notification="Added to favourites" notificationIcon="/images/ui/cm_favourite_add.png"></action>
+    <action type="player-link" URI="/ui/prf?cgsc=1&amp;u=%2FAddFavourite%3Ffn%3D%252Fvar%252Fmnt%252F192.0.2.100-music%252Fplaylist%252FA%2BBand%2B-%2BA%2BSong.flac%26service%3DLocalMusic" refreshScreen="true" haptic="true" notification="Added to favourites" notificationIcon="/images/ui/cm_favourite_add.png"></action>
   </item>
   <item icon="/images/ui/cm_addtoplaylist.png" text="Add to playlist…">
-    <action type="browse" URI="/AddToPlaylistOptions?service=LocalMusic&amp;songid=%2Fvar%2Fmnt%2F192.168.1.100-mediamusic%2Fplaylist%2F21+Savage+-+Gang+Shit.flac" resultType="AddToPlaylistOptions" title="Add to playlist…" service="LocalMusic"></action>
+    <action type="browse" URI="/AddToPlaylistOptions?service=LocalMusic&amp;songid=%2Fvar%2Fmnt%2F192.0.2.100-music%2Fplaylist%2FA+Band+-+A+Song.flac" resultType="AddToPlaylistOptions" title="Add to playlist…" service="LocalMusic"></action>
   </item>
   <item icon="/images/ui/cm_info.png" text="Info">
-    <action type="browse" URI="/Info?album=Gang+Shit&amp;artist=21+Savage&amp;service=LocalMusic&amp;title=Gang+Shit" resultType="Info" title="Info" service="LocalMusic"></action>
+    <action type="browse" URI="/Info?album=A+Record&amp;artist=A+Band&amp;service=LocalMusic&amp;title=A+Song" resultType="Info" title="Info" service="LocalMusic"></action>
   </item>
   <item icon="/images/ui/cm_info.png" text="Technical info">
-    <action type="browse" URI="/Info?category=technical&amp;filename=%2Fvar%2Fmnt%2F192.168.1.100-mediamusic%2Fplaylist%2F21+Savage+-+Gang+Shit.flac&amp;service=LocalMusic" resultType="BriefInfo" title="Technical info" service="LocalMusic"></action>
+    <action type="browse" URI="/Info?category=technical&amp;filename=%2Fvar%2Fmnt%2F192.0.2.100-music%2Fplaylist%2FA+Band+-+A+Song.flac&amp;service=LocalMusic" resultType="BriefInfo" title="Technical info" service="LocalMusic"></action>
   </item>
   <item icon="/images/ui/cm_delete.png" text="Delete from play queue">
-    <action type="player-link" URI="/Delete?id=0" refreshScreen="true" haptic="true" notification="Deleted &#34;Gang Shit&#34;"></action>
+    <action type="player-link" URI="/Delete?id=0" refreshScreen="true" haptic="true" notification="Deleted &#34;A Song&#34;"></action>
   </item>
 </contextMenu>"##;
 
@@ -2769,7 +2869,7 @@ mod tests {
     fn a_queue_item_menu_labels_its_rows_with_text() {
         let menu = parse(QUEUE_ITEM_MENU).expect("parses");
         assert!(menu.is_context_menu);
-        assert_eq!(menu.title.as_deref(), Some("Gang Shit"));
+        assert_eq!(menu.title.as_deref(), Some("A Song"));
 
         let labels: Vec<&str> = menu.items().filter_map(|item| item.label()).collect();
         assert_eq!(
@@ -2938,13 +3038,6 @@ mod tests {
         // Non-/Add commands carrying `playnow=1` do not start playback and must
         // not be rewritten.
         assert_eq!(appending("/DeleteFavourite?playnow=1&id=3"), None);
-
-        // Cross-pattern nesting in `without_playnow` must not leave a match
-        // behind after a later pattern removes the inner occurrence.
-        assert_eq!(
-            without_playnow("playn%26playnow%3D1ow%3D1%26"),
-            (String::new(), true)
-        );
     }
 
     #[test]
@@ -3203,7 +3296,15 @@ mod tests {
         doc.push_str("</screen>");
 
         let started = std::time::Instant::now();
-        let screen = parse(&doc).expect("parses");
+        let unlimited = ParseLimits {
+            items: usize::MAX,
+            sections: usize::MAX,
+            buttons: usize::MAX,
+            index: usize::MAX,
+            menu_actions: usize::MAX,
+            refresh_on: usize::MAX,
+        };
+        let screen = parse_with_limits(&doc, unlimited).expect("parses");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "took {:?}",
@@ -3211,6 +3312,33 @@ mod tests {
         );
         assert_eq!(screen.sections.iter().filter(|s| s.paged).count(), 1);
         assert!(screen.sections.last().unwrap().paged);
+    }
+
+    #[test]
+    fn a_screen_exceeding_element_ceilings_is_refused() {
+        let too_many_items = format!(
+            "<screen><list>{}</list></screen>",
+            "<item/>".repeat(ParseLimits::DEFAULT.items + 1)
+        );
+        assert!(parse(&too_many_items).is_err());
+
+        let too_many_sections = format!(
+            "<screen>{}</screen>",
+            "<row/>".repeat(ParseLimits::DEFAULT.sections + 1)
+        );
+        assert!(parse(&too_many_sections).is_err());
+
+        let too_many_buttons = format!(
+            "<screen>{}</screen>",
+            r#"<button text="x"/>"#.repeat(ParseLimits::DEFAULT.buttons + 1)
+        );
+        assert!(parse(&too_many_buttons).is_err());
+
+        let too_many_index = format!(
+            "<screen><index>{}</index></screen>",
+            r#"<item key="A" offset="0"/>"#.repeat(ParseLimits::DEFAULT.index + 1)
+        );
+        assert!(parse(&too_many_index).is_err());
     }
 
     /// Real screens nest a few levels. A document that nests far past that is

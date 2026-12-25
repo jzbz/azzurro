@@ -240,14 +240,27 @@ impl Store {
         }
     }
 
-    /// Flush staged bodies until none remain (or the store is sealed/failed),
-    /// releasing `scheduled` with a re-check so a concurrent `stage` + `sync`
-    /// cannot lose a wakeup.
+    fn permanently_sealed(&self) -> bool {
+        self.path.is_none() || self.sealed.load(Ordering::Relaxed)
+    }
+
+    /// Flush staged bodies until none remain (or the store is sealed, or the
+    /// same staged stamp just failed), releasing `scheduled` with a re-check so
+    /// a concurrent `stage` + `sync` cannot lose a wakeup even after a failed
+    /// write.
     fn drain(&self) {
         loop {
-            self.flush();
+            let attempted = self.flush_inner();
             self.scheduled.store(false, Ordering::Release);
-            let needs_more = !self.sealed() && self.pending.lock().unwrap().is_some();
+            let needs_more = !self.permanently_sealed()
+                && self
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|(stamp, _)| {
+                        !self.failed.load(Ordering::Relaxed) || Some(*stamp) != attempted
+                    });
             if !needs_more || self.scheduled.swap(true, Ordering::AcqRel) {
                 return;
             }
@@ -265,6 +278,12 @@ impl Store {
     /// Called on the way out, where blocking is the whole intention: a body
     /// still waiting when the runtime is dropped goes down with it.
     pub fn flush(&self) {
+        let _ = self.flush_inner();
+    }
+
+    /// Attempt to write whatever is currently staged, returning the stamp that
+    /// was attempted (if any).
+    fn flush_inner(&self) -> Option<u64> {
         let _writing = self.writing.lock().unwrap();
         // Asked before the body is touched, and every way out below leaves it
         // where it is. A store with nowhere to write and a sealed one both
@@ -272,9 +291,7 @@ impl Store {
         // back, so a station typed in over an unreadable file is at least
         // there for as long as the window is open. Taking it first meant the
         // pane came up empty again the moment it was reopened.
-        let Some(path) = self.path.as_deref() else {
-            return;
-        };
+        let path = self.path.as_deref()?;
         if self.sealed.load(Ordering::Relaxed) {
             if self.pending.lock().unwrap().is_some() {
                 tracing::warn!(
@@ -282,7 +299,7 @@ impl Store {
                     path.display()
                 );
             }
-            return;
+            return None;
         }
 
         // Cloned rather than taken, and cleared at the end. Between here and
@@ -292,14 +309,13 @@ impl Store {
         // the top of `read` exists to prevent, and for the stations file that
         // window is a whole fsync wide. A write that fails leaves it staged
         // too, so the next `sync` carries it rather than losing it.
-        let Some((stamp, body)) = self.pending.lock().unwrap().clone() else {
-            // Another writer carried this state out already. What is staged
-            // is always the whole file, so there is nothing left over.
-            return;
-        };
+        let (stamp, body) = self.pending.lock().unwrap().clone()?;
         #[cfg(test)]
-        if let Some(between) = self.between.lock().unwrap().take() {
-            between(self);
+        {
+            let between = self.between.lock().unwrap().take();
+            if let Some(between) = between {
+                between(self);
+            }
         }
 
         if let Some(parent) = path.parent()
@@ -312,12 +328,12 @@ impl Store {
             // staged and the next `sync` still tries, which is why this is not
             // the seal above. See [`Self::sealed`].
             self.failed.store(true, Ordering::Relaxed);
-            return;
+            return Some(stamp);
         }
         if let Err(e) = self.write(path, &body) {
             tracing::debug!("cannot write {}: {e}", path.display());
             self.failed.store(true, Ordering::Relaxed);
-            return;
+            return Some(stamp);
         }
         self.failed.store(false, Ordering::Relaxed);
 
@@ -328,6 +344,7 @@ impl Store {
         if pending.as_ref().is_some_and(|(newer, _)| *newer == stamp) {
             *pending = None;
         }
+        Some(stamp)
     }
 
     /// The temp file and the rename onto the target.
@@ -797,6 +814,61 @@ mod tests {
             }
         });
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn drain_retries_a_newer_body_staged_during_a_failed_write() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = Dir::new("retry-after-fail");
+        let temp = temp_name(&dir.file());
+        std::fs::create_dir_all(&temp).expect("block the first write");
+
+        let store = dir.store(Durability::Rename);
+        store.stage("first\n".to_owned());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_first = Arc::clone(&attempts);
+        let temp_second = temp.clone();
+        *store.between.lock().unwrap() = Some(Box::new(move |store: &Store| {
+            attempts_first.fetch_add(1, Ordering::SeqCst);
+            // Stage a newer body while "first" is in flight, and remove the
+            // blocker right before the retry writes "second".
+            store.stage("second\n".to_owned());
+            let attempts_second = Arc::clone(&attempts_first);
+            let temp_remove = temp_second.clone();
+            *store.between.lock().unwrap() = Some(Box::new(move |_: &Store| {
+                attempts_second.fetch_add(1, Ordering::SeqCst);
+                std::fs::remove_dir(&temp_remove).expect("unblock retry");
+            }));
+        }));
+        // One `drain` call: "first" fails because `temp` is a directory, then
+        // `drain` sees the newer stamp ("second") and retries it in the same
+        // pass, landing it and clearing the failure flag.
+        store.drain();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(!store.sealed(), "successful retry clears failure state");
+        assert_eq!(std::fs::read_to_string(dir.file()).unwrap(), "second\n");
+
+        // When the blocker remains, a newer stamp staged during a failed write
+        // is retried once and `drain` exits without spinning.
+        std::fs::create_dir_all(&temp).expect("block persistent failure");
+        let stuck = Arc::new(AtomicUsize::new(0));
+        let stuck_first = Arc::clone(&stuck);
+        store.stage("third\n".to_owned());
+        *store.between.lock().unwrap() = Some(Box::new(move |store: &Store| {
+            stuck_first.fetch_add(1, Ordering::SeqCst);
+            store.stage("fourth\n".to_owned());
+            let stuck_second = Arc::clone(&stuck_first);
+            *store.between.lock().unwrap() = Some(Box::new(move |_: &Store| {
+                stuck_second.fetch_add(1, Ordering::SeqCst);
+            }));
+        }));
+        store.drain();
+        assert_eq!(stuck.load(Ordering::SeqCst), 2);
+        assert!(store.sealed(), "persistent failure still reports sealed");
+        assert_eq!(store.read().as_deref(), Some("fourth\n"));
+        std::fs::remove_dir(&temp).expect("cleanup");
     }
 
     impl Store {

@@ -401,66 +401,6 @@ export component Modal inherits Rectangle {
     }
 }
 
-// Two mutually exclusive views sharing one panel. A pair of buttons would say
-// "two actions"; this says "one thing, seen two ways".
-export component Segmented inherits Rectangle {
-    in property <string> first;
-    in property <string> second;
-    in property <image> first-glyph;
-    in property <image> second-glyph;
-    in-out property <int> index: 0;
-    callback changed(int);
-
-    height: 30px;
-    border-radius: Theme.radius-small;
-    background: Theme.sunken;
-
-    HorizontalLayout {
-        padding: 2px;
-        spacing: 2px;
-
-        for entry[i] in [
-            { label: root.first, glyph: root.first-glyph },
-            { label: root.second, glyph: root.second-glyph },
-        ]: Rectangle {
-            border-radius: Theme.radius-small;
-            background: root.index == i
-                ? Theme.raised
-                : (segment.has-hover ? Theme.hover : transparent);
-            animate background { duration: Theme.quick; easing: ease-out; }
-
-            HorizontalLayout {
-                alignment: center;
-                spacing: 6px;
-                padding-left: 12px;
-                padding-right: 12px;
-
-                Icon {
-                    glyph: entry.glyph;
-                    width: 14px;
-                    height: 14px;
-                    tint: root.index == i ? Theme.accent : Theme.faint;
-                }
-
-                Text {
-                    text: entry.label;
-                    font-size: Theme.small-size;
-                    font-weight: root.index == i ? 600 : 400;
-                    color: root.index == i ? Theme.text : Theme.dim;
-                    vertical-alignment: center;
-                }
-            }
-
-            segment := TouchArea {
-                clicked => {
-                    root.index = i;
-                    root.changed(i);
-                }
-            }
-        }
-    }
-}
-
 // What a pane says when it has nothing to show.
 //
 // Extracted because the app had exactly one of these and it only ever appeared
@@ -681,7 +621,7 @@ export component Scrubber inherits Rectangle {
                 if (root.jump-to-click || Math.abs(self.mouse-x - self.pressed-x) > 3px) {
                     root.dragging = true;
                 }
-                if (root.dragging) {
+                if (root.dragging && root.width > 0px) {
                     root.preview = Math.clamp(self.mouse-x / root.width, 0, 1);
                 }
             }
@@ -690,7 +630,7 @@ export component Scrubber inherits Rectangle {
             if (event.kind == PointerEventKind.up) {
                 // A tap that never became a drag is only committed where a tap
                 // is meant to mean something.
-                if (root.dragging || root.jump-to-click) {
+                if ((root.dragging || root.jump-to-click) && root.width > 0px) {
                     root.seek(Math.clamp(self.mouse-x / root.width, 0, 1));
                 }
                 root.dragging = false;
@@ -1070,7 +1010,10 @@ export component TimeField inherits Rectangle {
                 return accept;
             }
             if (event.text == Key.Tab) { return reject; }
-            if (event.text >= "0" && event.text <= "9") {
+            if (event.text == "0" || event.text == "1" || event.text == "2"
+                || event.text == "3" || event.text == "4" || event.text == "5"
+                || event.text == "6" || event.text == "7" || event.text == "8"
+                || event.text == "9") {
                 // Slint gives the character; the arithmetic wants the number.
                 root.digit(
                     event.text == "0" ? 0 : event.text == "1" ? 1 : event.text == "2" ? 2

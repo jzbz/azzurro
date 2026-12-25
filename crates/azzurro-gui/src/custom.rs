@@ -213,8 +213,14 @@ pub fn sealed() -> bool {
 ///
 /// Failure is logged and swallowed, as with the players and searches beside
 /// it: losing a station is a smaller problem than refusing to run.
+#[cfg(not(test))]
 pub fn save(stations: &[Station]) {
     STORE.save(body(stations));
+}
+
+#[cfg(test)]
+pub fn save(stations: &[Station]) {
+    let _ = body(stations);
 }
 
 /// Say what the file should hold without writing it yet.
@@ -228,14 +234,24 @@ pub fn save(stations: &[Station]) {
 /// Staging and not simply waiting is what makes sure no exit path can lose it:
 /// whatever the window does next, the newest body is already the file's, and
 /// the next write of any kind carries it — including the one on the way out.
+#[cfg(not(test))]
 pub fn stage(stations: &[Station]) {
     STORE.stage(body(stations));
 }
 
+#[cfg(test)]
+pub fn stage(stations: &[Station]) {
+    let _ = body(stations);
+}
+
 /// Write whatever [`stage`] left, off this thread.
+#[cfg(not(test))]
 pub fn sync() {
     STORE.sync();
 }
+
+#[cfg(test)]
+pub fn sync() {}
 
 /// Write whatever is left, here and now. For the way out.
 pub fn flush() {

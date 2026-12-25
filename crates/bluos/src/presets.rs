@@ -28,7 +28,7 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Presets {
     /// Which version of the list this is. Changes on every edit.
-    #[serde(rename = "@prid")]
+    #[serde(rename = "@prid", default, deserialize_with = "crate::status::lenient")]
     pub prid: Option<u32>,
     #[serde(default, rename = "preset")]
     pub presets: Vec<Preset>,
@@ -133,5 +133,17 @@ mod tests {
             quick_xml::de::from_str(r#"<preset id="1" url="http://example.invalid/s"></preset>"#)
                 .expect("parses");
         assert_eq!(Presets::label(&one), "http://example.invalid/s");
+    }
+
+    #[test]
+    fn blank_or_non_numeric_prid_parses_leniently() {
+        for xml in [
+            r#"<presets prid=""><preset id="1" name="One" url="http://example.invalid/1"/></presets>"#,
+            r#"<presets prid="soon"><preset id="1" name="One" url="http://example.invalid/1"/></presets>"#,
+        ] {
+            let parsed: Presets = quick_xml::de::from_str(xml).expect("lenient prid parses");
+            assert_eq!(parsed.prid, None);
+            assert_eq!(parsed.presets.len(), 1);
+        }
     }
 }

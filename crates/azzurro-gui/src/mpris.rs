@@ -559,6 +559,11 @@ impl Exported {
     /// Called from `publish`, which runs on a tokio task.
     async fn art_url(&self, status: &Status) -> Option<String> {
         let url = self.player_art(status)?;
+        if let Some((seen, Some(offered))) = &*self.art.lock().unwrap()
+            && *seen == url
+        {
+            return Some(offered.clone());
+        }
         let offered = self.artwork.for_desktop(&url).await;
         *self.art.lock().unwrap() = Some((url, offered.clone()));
         offered
@@ -748,7 +753,7 @@ impl PlayerInterface for Exported {
             LoopStatus::Track => Repeat::One,
             LoopStatus::Playlist => Repeat::All,
         };
-        let _ = self.send(Action::Repeat(mode));
+        self.send(Action::Repeat(mode))?;
         Ok(())
     }
 
@@ -770,7 +775,7 @@ impl PlayerInterface for Exported {
     }
 
     async fn set_shuffle(&self, shuffle: bool) -> ZbusResult<()> {
-        let _ = self.send(Action::Shuffle(shuffle));
+        self.send(Action::Shuffle(shuffle))?;
         Ok(())
     }
 
@@ -792,9 +797,9 @@ impl PlayerInterface for Exported {
     }
 
     async fn set_volume(&self, volume: Volume) -> ZbusResult<()> {
-        let _ = self.send(Action::Volume(
+        self.send(Action::Volume(
             (volume.clamp(0.0, 1.0) * 100.0).round() as i32
-        ));
+        ))?;
         Ok(())
     }
 

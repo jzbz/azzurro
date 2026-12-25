@@ -175,11 +175,7 @@ pub struct Master {
 
 impl Master {
     pub fn device_id(&self) -> Option<DeviceId> {
-        let host: std::net::IpAddr = self.host.trim().parse().ok()?;
-        Some(DeviceId::new(
-            host,
-            self.port.unwrap_or(crate::DEFAULT_PORT),
-        ))
+        peer_device_id(&self.host, self.port)
     }
 
     pub fn is_reconnecting(&self) -> bool {
@@ -199,12 +195,25 @@ pub struct Slave {
 
 impl Slave {
     pub fn device_id(&self) -> Option<DeviceId> {
-        let host: std::net::IpAddr = self.id.as_deref()?.trim().parse().ok()?;
-        Some(DeviceId::new(
-            host,
-            self.port.unwrap_or(crate::DEFAULT_PORT),
-        ))
+        peer_device_id(self.id.as_deref()?, self.port)
     }
+}
+
+/// Parse a peer address from `<master>` or `<slave>`, canonicalizing
+/// IPv4-mapped IPv6 addresses and rejecting non-unicast hosts or port 0.
+/// Loopback remains allowed for local test/demo players.
+fn peer_device_id(raw_host: &str, port: Option<u16>) -> Option<DeviceId> {
+    let host = raw_host
+        .trim()
+        .parse::<std::net::IpAddr>()
+        .ok()?
+        .to_canonical();
+    let port = port.unwrap_or(crate::DEFAULT_PORT);
+    let broadcast = matches!(host, std::net::IpAddr::V4(v4) if v4.is_broadcast());
+    if port == 0 || host.is_unspecified() || host.is_multicast() || broadcast {
+        return None;
+    }
+    Some(DeviceId::new(host, port))
 }
 
 /// Where this player can sit in a stereo or surround zone.
@@ -445,16 +454,14 @@ impl Status {
     /// Whether the current source offers `name` — `skip`, `back`, `love`, and
     /// so on.
     ///
-    /// The rule is the official controller's, and it is not obvious. An action
-    /// counts as available only if it is listed *with a URL*; a listing without
-    /// one is a declaration that it is unavailable. When nothing matches, the
-    /// fallback is "anything that is not a stream can do it", because
-    /// `streamUrl` is set when the player is playing a URL directly rather
-    /// than working through its queue — a radio stream or a physical input,
-    /// neither of which has a next track.
+    /// The rule follows the official controller: an action listed with a
+    /// non-empty URL is explicitly offered and returns `true`; otherwise this
+    /// falls back to [`Status::is_queue_based`], because `streamUrl` is set
+    /// when the player is playing a stream or physical input directly rather
+    /// than working through its queue.
     ///
     /// So a player on HDMI ARC lists `back` without a URL and sets `streamUrl`
-    /// to its capture device, and both branches say no.
+    /// to its capture device, and the fallback says no.
     pub fn can(&self, name: &str) -> bool {
         if self
             .actions()
@@ -1026,5 +1033,28 @@ mod tests {
             let sync: SyncStatus = quick_xml::de::from_str(xml).unwrap();
             assert_eq!(sync.device_id(reached_at), reached_at, "for {xml}");
         }
+    }
+
+    #[test]
+    fn peer_device_ids_canonicalize_mapped_v6_and_reject_invalid_addresses() {
+        let sync: SyncStatus = quick_xml::de::from_str(
+            r#"<SyncStatus etag="1" id="192.0.2.155:11000" name="A" model="X">
+                <master port="11000">::ffff:192.0.2.10</master>
+                <slave id="::ffff:192.0.2.11" port="11000"/>
+                <slave id="127.0.0.1" port="11001"/>
+                <slave id="0.0.0.0" port="11000"/>
+                <slave id="224.0.0.1" port="11000"/>
+                <slave id="255.255.255.255" port="11000"/>
+                <slave id="192.0.2.12" port="0"/>
+            </SyncStatus>"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            sync.master_id().map(|id| id.to_string()).as_deref(),
+            Some("192.0.2.10:11000")
+        );
+        let slaves: Vec<String> = sync.slave_ids().map(|id| id.to_string()).collect();
+        assert_eq!(slaves, vec!["192.0.2.11:11000", "127.0.0.1:11001"]);
     }
 }

@@ -95,3 +95,28 @@ fn numeric(rest: &str) -> Option<(&str, String)> {
     let decoded = crate::xml::entity(&reference[1..reference.len() - 1]);
     (decoded != reference).then_some((reference, decoded))
 }
+
+/// Whether `raw` contains `display:none`, ignoring ASCII case and whitespace.
+///
+/// Shared between [`crate::forms`] and [`crate::reports`] so both treat inline
+/// `style="display : none"` hiding identically without allocating.
+pub(crate) fn contains_display_none(raw: &str) -> bool {
+    const NEEDLE: &[u8] = b"display:none";
+    let mut matched = 0;
+    for &b in raw.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b.eq_ignore_ascii_case(&NEEDLE[matched]) {
+            matched += 1;
+            if matched == NEEDLE.len() {
+                return true;
+            }
+        } else if b.eq_ignore_ascii_case(&NEEDLE[0]) {
+            matched = 1;
+        } else {
+            matched = 0;
+        }
+    }
+    false
+}

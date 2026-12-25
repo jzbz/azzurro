@@ -41,7 +41,7 @@
 //! fact about the player rather than a gap here.
 
 use crate::error::{Error, Result};
-use crate::xml::{attributes, local_name};
+use crate::xml::{attributes, flag, local_name};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
@@ -120,7 +120,9 @@ impl Progress {
 
     /// A percentage to draw, where the player gives one worth drawing.
     pub fn bar(&self) -> Option<u32> {
-        self.percent.filter(|_| self.total.is_some_and(|t| t > 0))
+        self.percent
+            .filter(|_| self.total.is_some_and(|t| t > 0))
+            .map(|p| p.min(100))
     }
 }
 
@@ -229,11 +231,6 @@ pub fn in_sync_status(xml: &str) -> Result<Option<Progress>> {
     Err(Error::Screen(
         "upgrade status: neither a SyncStatus nor an upgrade stage".to_owned(),
     ))
-}
-
-/// `1` and `true` both mean yes here — the player uses each in places.
-fn flag(raw: Option<String>) -> bool {
-    matches!(raw.as_deref(), Some("1") | Some("true"))
 }
 
 fn number(raw: Option<String>) -> Option<u32> {
@@ -345,6 +342,7 @@ mod tests {
         assert_eq!(at(4, 4, 100).stage(), Stage::Rebooting, "the last step");
         assert_eq!(at(3, 4, 90).percent, Some(90));
         assert_eq!(at(3, 4, 90).bar(), Some(90));
+        assert_eq!(at(3, 4, 150).bar(), Some(100));
     }
 
     /// What a Powernode actually sends: stage two, and not one counter in it.

@@ -115,6 +115,7 @@ fn read(text: &str) -> Vec<Remembered> {
         let (identity, pinned) = match (words.next(), words.next(), words.next()) {
             (None, _, _) => (None, true),
             (Some("pinned"), None, _) => (None, true),
+            (Some("unpinned"), None, _) => (None, false),
             (Some(mac), None, _) => {
                 let identity = crate::identity_from_mac(mac);
                 if identity.is_none() {
@@ -282,6 +283,8 @@ fn body(players: &[Remembered]) -> String {
             if player.pinned {
                 body.push_str(" pinned");
             }
+        } else if !player.pinned {
+            body.push_str(" unpinned");
         }
         body.push('\n');
     }
@@ -402,6 +405,7 @@ mod tests {
         let players = vec![
             at("192.168.1.156:11000", Some("00005e005301")),
             pinned_at("192.168.1.7:11000", None),
+            at("192.168.1.8:11000", None),
             at("[fe80::1]:11000", Some("aabbccddeeff")),
             pinned_at("10.99.0.50:11000", Some("001122334455")),
         ];
@@ -412,6 +416,10 @@ mod tests {
             "written the way the player writes its own MAC: {text:?}"
         );
         assert!(text.contains("192.168.1.7:11000\n"));
+        assert!(
+            text.contains("192.168.1.8:11000 unpinned\n"),
+            "discovered players without a MAC must not reload as pinned: {text:?}"
+        );
         assert!(
             text.contains("10.99.0.50:11000 00:11:22:33:44:55 pinned\n"),
             "pinned addresses preserve their pinned marker alongside the MAC: {text:?}"

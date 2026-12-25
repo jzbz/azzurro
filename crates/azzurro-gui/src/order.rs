@@ -111,8 +111,14 @@ fn body(orders: &Orders) -> String {
 
 /// Write the whole map back, off whatever thread asked. Failure is logged and
 /// swallowed: a preference that will not persist is not a reason to stop.
+#[cfg(not(test))]
 pub fn save(orders: &Orders) {
     STORE.save(body(orders));
+}
+
+#[cfg(test)]
+pub fn save(orders: &Orders) {
+    let _ = body(orders);
 }
 
 /// Write whatever is left, here and now. For the way out.

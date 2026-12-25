@@ -114,28 +114,7 @@ fn is_hidden_tag(open_tag: &str) -> bool {
                     .get(..7)
                     .is_some_and(|head| head.eq_ignore_ascii_case(b"hidden="))
         });
-    has_hidden_attr || contains_display_none(open_tag)
-}
-
-fn contains_display_none(open_tag: &str) -> bool {
-    const NEEDLE: &[u8] = b"display:none";
-    let mut matched = 0;
-    for &b in open_tag.as_bytes() {
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        if b.eq_ignore_ascii_case(&NEEDLE[matched]) {
-            matched += 1;
-            if matched == NEEDLE.len() {
-                return true;
-            }
-        } else if b.eq_ignore_ascii_case(&NEEDLE[0]) {
-            matched = 1;
-        } else {
-            matched = 0;
-        }
-    }
-    false
+    has_hidden_attr || crate::html::contains_display_none(open_tag)
 }
 
 /// One music service the player can be signed into.
@@ -185,9 +164,9 @@ pub fn services(html: &str) -> Vec<Service> {
             continue;
         }
         out.push(Service {
-            id: id.trim_matches('"').to_owned(),
+            id: crate::html::unescape(id.trim_matches('"')),
             name,
-            href: href.to_owned(),
+            href: crate::html::unescape(href),
         });
     }
     out
@@ -200,7 +179,7 @@ pub fn services(html: &str) -> Vec<Service> {
 pub fn shares(html: &str) -> (Option<String>, Vec<Share>) {
     let action = between(html, "<form id=\"configshareform\"", ">")
         .and_then(|form| between(form, "action=\"", "\""))
-        .map(str::to_owned);
+        .map(crate::html::unescape);
 
     let mut out = Vec::new();
     for field in html.split("<input name=\"").skip(1) {
@@ -299,14 +278,14 @@ pub fn diagnostics(html: &str) -> Vec<(String, String)> {
 pub fn upgrade_action(html: &str) -> Option<(String, String)> {
     let content = html.split("data-role=\"content\"").nth(1)?;
     let anchor = content.split("<a ").nth(1)?;
-    let href = between(anchor, "href=\"", "\"")?;
+    let href = crate::html::unescape(between(anchor, "href=\"", "\"")?);
     let label = between(anchor, ">", "</a>")
         .map(strip_tags)
         .unwrap_or_default();
 
     // A jQuery Mobile page is full of navigation chrome; only a link that says
     // what it does is worth offering as an action.
-    (!href.is_empty() && !label.is_empty()).then(|| (label, href.to_owned()))
+    (!href.is_empty() && !label.is_empty()).then_some((label, href))
 }
 
 fn between<'a>(haystack: &'a str, open: &str, close: &str) -> Option<&'a str> {
@@ -582,5 +561,29 @@ mod tests {
         single_huge_hidden_tag
             .push_str(r#"style="display: none">Hidden</div><div class="bs-error">Shown</div>"#);
         assert_eq!(message(&single_huge_hidden_tag), "Shown");
+    }
+
+    #[test]
+    fn services_shares_and_upgrade_links_decode_html_entities() {
+        let svc_html = r#"<li id="Qobuz&amp;Co"><a href="/credentials?service=Qobuz&amp;noheader=1&amp;schemaVersion=35">Qobuz <span class="bs-list-logo"></span></a></li>"#;
+        let svcs = services(svc_html);
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0].id, "Qobuz&Co");
+        assert_eq!(
+            svcs[0].href,
+            "/credentials?service=Qobuz&noheader=1&schemaVersion=35"
+        );
+
+        let share_html =
+            r#"<form id="configshareform" action="/findremoveshares?noheader=1&amp;v=2"></form>"#;
+        let (action, _) = shares(share_html);
+        assert_eq!(action.as_deref(), Some("/findremoveshares?noheader=1&v=2"));
+
+        let upg_html =
+            r#"<div data-role="content"><a href="/upgrade?doit=1&amp;v=2">Install</a></div>"#;
+        assert_eq!(
+            upgrade_action(upg_html),
+            Some(("Install".to_owned(), "/upgrade?doit=1&v=2".to_owned()))
+        );
     }
 }

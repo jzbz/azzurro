@@ -202,6 +202,9 @@ pub fn parse(html: &str) -> Vec<Form> {
                     ("form", false) => {
                         by_name.clear();
                         radio_ids.clear();
+                        choosing = None;
+                        option = None;
+                        label = None;
                         open = Some(Form {
                             action: attrs.get("action").cloned().unwrap_or_default(),
                             post: attrs
@@ -226,6 +229,10 @@ pub fn parse(html: &str) -> Vec<Form> {
                             name_the_fields(&mut form, &labels);
                             forms.push(form);
                         }
+                        labels.clear();
+                        label = None;
+                        choosing = None;
+                        option = None;
                     }
 
                     ("label", false) => {
@@ -461,7 +468,7 @@ fn is_hidden(attrs: &BTreeMap<String, String>) -> bool {
     attrs.contains_key("hidden")
         || attrs
             .get("style")
-            .is_some_and(|style| style.replace(' ', "").contains("display:none"))
+            .is_some_and(|style| crate::html::contains_display_none(style))
 }
 
 /// The longest a label is kept.
@@ -1238,6 +1245,38 @@ mod tests {
                 ("LOSSLESS", "CD (16-bit up to 48 kHz)", true),
                 ("HI_RES_LOSSLESS", "HiRes (24-bit up to 192 kHz)", false),
             ]
+        );
+    }
+
+    #[test]
+    fn display_none_style_is_matched_case_insensitively_with_whitespace() {
+        let page = r#"
+<form action="/credentials" method="POST">
+  <div style="DISPLAY :	NONE"><input name="secret" type="text"/></div>
+  <input name="visible" type="text"/>
+</form>"#;
+        let forms = parse(page);
+        let names: Vec<&str> = forms[0].fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["visible"]);
+    }
+
+    #[test]
+    fn labels_and_open_select_do_not_leak_across_forms() {
+        let page = r#"
+<form action="/first" method="POST">
+  <label for="f1">First Label</label>
+  <input id="f1" name="a" type="text"/>
+  <select name="dangling"><option value="1">One
+</form>
+<form action="/second" method="POST">
+  <input id="f1" name="second_field" type="text"/>
+</form>"#;
+        let forms = parse(page);
+        assert_eq!(forms.len(), 2);
+        assert_eq!(forms[0].fields[0].label, "First Label");
+        assert_eq!(
+            forms[1].fields[0].label, "Second_field",
+            "labels from the first form must not leak onto the second form"
         );
     }
 }

@@ -325,10 +325,14 @@ impl Setting {
         })
     }
 
-    /// The current value as a number, for the sliders.
+    /// The current value as a finite number, for the sliders.
     pub fn number(&self) -> Option<f32> {
-        self.value.as_deref()?.parse().ok()
+        self.value.as_deref().and_then(finite_f32)
     }
+}
+
+fn finite_f32(raw: &str) -> Option<f32> {
+    raw.parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
 /// One option of a list, or of a boolean that names its two states.
@@ -494,10 +498,14 @@ fn open(
             if let Some(setting) = setting.as_mut() {
                 if let Some(min) = a.remove("min") {
                     setting.range = Some(Bounds {
-                        min: min.parse().unwrap_or(0.0),
-                        max: a.remove("max").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                        step: a.remove("step").and_then(|v| v.parse().ok()),
-                        min_range: a.remove("minRange").and_then(|v| v.parse().ok()),
+                        min: finite_f32(&min).unwrap_or(0.0),
+                        max: a
+                            .remove("max")
+                            .as_deref()
+                            .and_then(finite_f32)
+                            .unwrap_or(0.0),
+                        step: a.remove("step").as_deref().and_then(finite_f32),
+                        min_range: a.remove("minRange").as_deref().and_then(finite_f32),
                         units: a.remove("units"),
                     });
                 } else if let Some(name) = a.remove("name") {
@@ -943,5 +951,24 @@ mod tests {
             );
         }
         assert!(parse(r#"<settings pageId="audio"/>"#, "http://x").is_ok());
+    }
+
+    #[test]
+    fn non_finite_range_bounds_and_values_are_rejected() {
+        let parsed = parse(
+            r#"<settings>
+                <setting id="s" name="s" class="range" value="NaN">
+                    <value min="NaN" max="inf" step="-inf" minRange="NaN"/>
+                </setting>
+            </settings>"#,
+            "http://x",
+        )
+        .unwrap();
+        let setting = parsed.settings()[0];
+        assert_eq!(setting.number(), None);
+        let bounds = setting.range.as_ref().expect("bounds");
+        assert!(bounds.min.is_finite() && bounds.max.is_finite());
+        assert_eq!(bounds.step, None);
+        assert_eq!(bounds.min_range, None);
     }
 }

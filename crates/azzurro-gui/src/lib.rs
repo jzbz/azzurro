@@ -140,6 +140,13 @@ use searches::KEEP as RECENT_SEARCHES;
 /// Adding a player by hand ignores it — that is a decision, not a broadcast.
 const MAX_TRACKED: usize = 256;
 
+/// How many players discovery may adopt from a single IP address.
+///
+/// Multi-zone BluOS hardware exposes a handful of zones on one host; capping
+/// discovery per host prevents a single LAN host announcing many ports from
+/// filling `MAX_TRACKED` and starving genuine speakers.
+const MAX_PER_HOST_TRACKED: usize = 8;
+
 /// How often to ask a player how its upgrade is going.
 ///
 /// The same interval the official controller uses. Frequent enough that the
@@ -659,6 +666,10 @@ struct Browsing {
     /// the play queue are two lists on screen at once, and one of them paging
     /// must not stop the other from doing it.
     fetching_queue: bool,
+    /// Queue pagination latch `(device, pid, queue_rev)` set when a page fetch
+    /// fails or returns no fitting rows, stopping `queue-list` geometry changes
+    /// from re-triggering endless retries until the queue is replaced or grows.
+    queue_stalled: Option<(DeviceId, Option<u32>, u64)>,
     /// What has been searched for, most recent first.
     ///
     /// The player does not keep this — the official controller keeps its own,
@@ -1173,6 +1184,10 @@ struct Crumb {
 
 /// Cumulative auto-paging ceiling for a single browse screen.
 const MAX_SCREEN_ITEMS: usize = 50_000;
+const MAX_SCREEN_SECTIONS: usize = 512;
+const MAX_SCREEN_BUTTONS: usize = 64;
+const MAX_SCREEN_INDEX: usize = 512;
+const MAX_SCREEN_MENU_ACTIONS: usize = 64;
 
 /// Maximum tiles rendered inside a single non-virtualized horizontal shelf or
 /// selector chip strip.
@@ -1187,8 +1202,20 @@ fn next_queue_rev() -> u64 {
 }
 
 fn cap_screen_items(screen: &mut Screen) {
+    screen.sections.truncate(MAX_SCREEN_SECTIONS);
+    screen.buttons.truncate(MAX_SCREEN_BUTTONS);
+    screen.index.truncate(MAX_SCREEN_INDEX);
+    screen.menu_actions.truncate(MAX_SCREEN_MENU_ACTIONS);
+    if let Some(header) = screen.header.as_mut() {
+        header.buttons.truncate(MAX_SCREEN_BUTTONS);
+    }
+    if let Some(mode) = screen.mode_indicator.as_mut() {
+        mode.buttons.truncate(MAX_SCREEN_BUTTONS);
+    }
     let mut remaining = MAX_SCREEN_ITEMS;
     for section in &mut screen.sections {
+        section.buttons.truncate(MAX_SCREEN_BUTTONS);
+        section.menu_actions.truncate(MAX_SCREEN_MENU_ACTIONS);
         if section.items.len() > remaining {
             section.items.truncate(remaining);
         }
@@ -1547,8 +1574,9 @@ struct Entry {
     /// or Add Player), preserved when its MAC is learned on `/SyncStatus`.
     pinned: bool,
     /// Fetched on demand, and dropped when the player says the queue was
-    /// replaced.
-    queue: Option<Queue>,
+    /// replaced. Shared via `Arc` so `publish_queue` snapshots in O(1) without
+    /// deep-cloning up to `MAX_QUEUE_SONGS` tracks under the registry lock.
+    queue: Option<Arc<Queue>>,
     /// Monotonic stamp identifying the current queue instance; unchanged across
     /// `fetch_more_queue` appends and bumped when `queue` is replaced or cleared.
     queue_base: u64,
@@ -1960,6 +1988,8 @@ struct Backend {
     queue_buttons_gen: Arc<AtomicU64>,
     /// Abort handle of the currently in-flight `fetch_queue_buttons` task.
     queue_buttons_task: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    /// Abort handle of the currently in-flight `HelpKind::Upgrade` check task.
+    upgrade_check_task: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     /// Whether a stale-screen refresh is already in flight.
     ///
     /// Staleness is decided by comparing the screen's `refreshOnStatusChange`
@@ -2058,8 +2088,10 @@ fn american(text: &str) -> String {
         if word.is_empty() {
             return;
         }
-        let lower = word.to_lowercase();
-        match PAIRS.iter().find(|(from, _)| *from == lower) {
+        match PAIRS
+            .iter()
+            .find(|(from, _)| word.eq_ignore_ascii_case(from))
+        {
             Some((_, to)) => {
                 // Match the case of what was written. Three shapes and no
                 // more, because that is all these labels use: a section
@@ -2334,11 +2366,17 @@ fn tier_and_format(status: Option<&bluos::Status>) -> (String, String) {
 /// there is room to say it.
 fn quality_label(raw: &str) -> String {
     let raw = raw.trim();
-    match raw.to_ascii_lowercase().as_str() {
-        "" => String::new(),
-        "hd" => "HR".to_owned(),
-        "mqa" | "mqaauthored" | "mqastudio" => "MQA".to_owned(),
-        _ => kilobits(raw).unwrap_or_else(|| raw.to_ascii_uppercase()),
+    if raw.is_empty() {
+        String::new()
+    } else if raw.eq_ignore_ascii_case("hd") {
+        "HR".to_owned()
+    } else if raw.eq_ignore_ascii_case("mqa")
+        || raw.eq_ignore_ascii_case("mqaauthored")
+        || raw.eq_ignore_ascii_case("mqastudio")
+    {
+        "MQA".to_owned()
+    } else {
+        kilobits(raw).unwrap_or_else(|| raw.to_ascii_uppercase())
     }
 }
 
@@ -2376,10 +2414,13 @@ fn kilobits(raw: &str) -> Option<String> {
 ///
 /// `None` for a tier with nothing to add, which is every other one.
 fn authoring(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "mqaauthored" => Some("MQA authored"),
-        "mqastudio" => Some("MQA Studio"),
-        _ => None,
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("mqaauthored") {
+        Some("MQA authored")
+    } else if raw.eq_ignore_ascii_case("mqastudio") {
+        Some("MQA Studio")
+    } else {
+        None
     }
 }
 
@@ -2645,12 +2686,13 @@ fn judge_grouping(
                 .and_then(|leader| leader.sync.as_ref())
                 .is_some_and(|sync| sync.slave_ids().any(|slave| slave == id))
         };
-    card.groupable = offers_grouping(
-        selected,
-        id,
-        card,
-        master.is_some_and(Entry::takes_grouping),
-    );
+    card.groupable = !entry.upgrade_in_flight()
+        && offers_grouping(
+            selected,
+            id,
+            card,
+            master.is_some_and(Entry::takes_grouping),
+        );
 }
 
 /// What stands in the way of a grouping request involving `entry`, the player
@@ -2662,7 +2704,7 @@ fn judge_grouping(
 /// update is the reason that will end on its own.
 fn not_grouping(entry: &Entry, id: DeviceId) -> String {
     let name = called(&entry.view.name, id);
-    if entry.upgrading.is_some() || entry.view.upgrading {
+    if entry.upgrade_in_flight() || entry.view.upgrading {
         format!("{name} is installing an update")
     } else {
         format!("{name} is not responding")
@@ -2703,7 +2745,7 @@ fn grouping_all(
         Err("No other players to group".to_owned())
     } else {
         let updating: Vec<String> = others()
-            .filter(|(_, entry)| entry.upgrading.is_some() || entry.view.upgrading)
+            .filter(|(_, entry)| entry.upgrade_in_flight() || entry.view.upgrading)
             .map(|(id, entry)| called(&entry.view.name, *id))
             .collect();
         Err(match updating.as_slice() {
@@ -2902,7 +2944,7 @@ async fn follow_upgrade_gen(backend: Backend, id: DeviceId, start: Start, genera
 
     loop {
         if started.elapsed() > UPGRADE_PATIENCE {
-            backend.clear_upgrade_gen(id, generation);
+            backend.clear_upgrade_gen_with_reachability(id, generation, None);
             say(
                 &backend.ui,
                 "Still updating after twenty minutes — check the player itself",
@@ -2947,7 +2989,7 @@ async fn follow_upgrade_gen(backend: Backend, id: DeviceId, start: Start, genera
                     upgraded = true;
                 }
                 if since.elapsed() > silence_budget(start) {
-                    backend.clear_upgrade_gen(id, generation);
+                    backend.clear_upgrade_gen_with_reachability(id, generation, Some(false));
                     // Only a player that was seen updating can be lost while
                     // updating. Where nothing was ever seen — the start went
                     // unanswered and so has everything since — the honest
@@ -3112,7 +3154,8 @@ fn offer_dialog(backend: &Backend, id: DeviceId, selection: u64, dialog: bluos::
 /// over the queue and transport of whichever is selected, so a menu of the
 /// last player's track read as being about this one's while Play now and
 /// Remove from queue ran, rightly, on the player that served it.
-fn put_up_menu(backend: &Backend, id: DeviceId, selection: u64, menu: Screen) {
+fn put_up_menu(backend: &Backend, id: DeviceId, selection: u64, mut menu: Screen) {
+    cap_screen_items(&mut menu);
     {
         let mut browsing = backend.browsing.lock().unwrap();
         // With the lock held, for the reason on `Backend::still_selected`.
@@ -3513,7 +3556,19 @@ fn keep_on_screen(artwork: &artwork::Artwork, view: &Viewing, header: Option<&st
 /// the work worth not doing for rows that have not changed. See [`Backend::
 /// sent_items`].
 fn flatten_browse(blocks: Vec<BlockData>) -> Vec<ItemData> {
-    let mut items: Vec<ItemData> = Vec::new();
+    let cap: usize = blocks
+        .iter()
+        .map(|block| {
+            if block.kind == 3 {
+                1
+            } else {
+                let heading = usize::from(block.kind != 2 && !block.title.is_empty());
+                let body = if block.kind == 0 { block.rows.len() } else { 1 };
+                heading + body
+            }
+        })
+        .sum();
+    let mut items: Vec<ItemData> = Vec::with_capacity(cap);
     for block in blocks {
         // A way in carries its own title and has nothing under it, so it is
         // one item and never gets a heading above it.
@@ -4029,7 +4084,9 @@ fn wire(ui: &AppWindow, commands: mpsc::UnboundedSender<Command>) {
 
     let tx = commands.clone();
     ui.on_play_track(move |id, index| {
-        dispatch(&tx, &id, Action::PlayQueueIndex(index.max(0) as u32))
+        if index >= 0 {
+            dispatch(&tx, &id, Action::PlayQueueIndex(index as u32));
+        }
     });
 
     let tx = commands.clone();
@@ -4063,7 +4120,9 @@ fn wire(ui: &AppWindow, commands: mpsc::UnboundedSender<Command>) {
     // The row's position is the window's business, not the backend's: it has
     // already been written to `queue-menu-y` by the time this runs.
     ui.on_queue_menu(move |song, _at| {
-        let _ = tx.send(Command::QueueMenu(song.max(0) as u32));
+        if song >= 0 {
+            let _ = tx.send(Command::QueueMenu(song as u32));
+        }
     });
 
     let tx = commands.clone();
@@ -4073,7 +4132,9 @@ fn wire(ui: &AppWindow, commands: mpsc::UnboundedSender<Command>) {
 
     let tx = commands.clone();
     ui.on_queue_menu_activate(move |at| {
-        let _ = tx.send(Command::QueueMenuAction(at.max(0) as usize));
+        if at >= 0 {
+            let _ = tx.send(Command::QueueMenuAction(at as usize));
+        }
     });
 
     let tx = commands.clone();
@@ -4513,6 +4574,7 @@ async fn run(
         queue_reads: Arc::new(AtomicU64::new(0)),
         queue_buttons_gen: Arc::new(AtomicU64::new(0)),
         queue_buttons_task: Arc::default(),
+        upgrade_check_task: Arc::default(),
         refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         orders: Arc::new(Mutex::new(order::load())),
         decoded: Arc::new(Mutex::new(decoded::load())),
@@ -4804,6 +4866,14 @@ impl Backend {
             return;
         }
 
+        if player.port() == 0 {
+            tracing::debug!(
+                address = %announce.address,
+                "ignoring an announcement with port 0"
+            );
+            return;
+        }
+
         let id = DeviceId::new(announce.address, player.port());
         let identity = identity_of(&announce.node_id);
         self.adopt_local(id, player, identity, http);
@@ -4816,30 +4886,21 @@ impl Backend {
         identity: Option<String>,
         http: &reqwest::Client,
     ) {
+        if id.port == 0 {
+            tracing::debug!(%id, "ignoring an announcement with port 0");
+            return;
+        }
+
         // Before the cap below rather than after it: retiring the address the
         // player has left is what makes room for the one it is announcing
         // from, and a household at the cap would otherwise never be able to
         // follow a move. Only a brand-new player (when `move_entry` retired
-        // nothing) is checked against `MAX_TRACKED`, so a move can never
-        // retire the old entry and orphan `selected` when the registry is
-        // already over the cap or another task races to fill the freed slot.
+        // nothing) is checked against `MAX_TRACKED` and `MAX_PER_HOST_TRACKED`,
+        // atomically inside `track_as` under the registry lock so concurrent
+        // announcements cannot race past the cap.
         let moved = identity
             .as_deref()
             .and_then(|identity| self.move_entry(identity, id));
-
-        // A cap on top, because a subnet is not itself small: one datagram can
-        // carry dozens of identities and a wide netmask leaves room for
-        // thousands. Every one of them would be a permanent poller and another
-        // O(n) rebuild of the player list. Far above any real system — the
-        // largest BluOS install is a few dozen zones — so the only thing this
-        // can turn away is a flood.
-        if moved.is_none() {
-            let registry = self.registry.lock().unwrap();
-            if registry.len() >= MAX_TRACKED && !registry.contains_key(&id) {
-                tracing::warn!("ignoring an announcement: already tracking {MAX_TRACKED} players");
-                return;
-            }
-        }
 
         self.track_as(
             id,
@@ -4849,6 +4910,7 @@ impl Backend {
             identity,
             Provenance::Settled,
             false,
+            moved.is_none(),
         );
 
         // After the entry exists, not before. `Carried` publishes the queue
@@ -4984,7 +5046,7 @@ impl Backend {
             };
             let was_upgrading = registry
                 .get(&old)
-                .is_some_and(|entry| entry.upgrading.is_some() || entry.view.upgrading);
+                .is_some_and(|entry| entry.upgrade_in_flight() || entry.view.upgrading);
             // The address it left goes, and the art allow-list's entry for it
             // with the last row there, under this same guard; see `retire`.
             self.retire(&mut registry, old);
@@ -5273,7 +5335,11 @@ impl Backend {
         if let Some(entry) = registry.remove(&id) {
             entry.poll.retire();
         }
-        if !registry.keys().any(|at| at.host == id.host) {
+        let canonical = id.host.to_canonical();
+        if !registry
+            .keys()
+            .any(|at| at.host.to_canonical() == canonical)
+        {
             self.artwork.forget_player(id.host);
         }
     }
@@ -5964,13 +6030,22 @@ impl Backend {
     /// with the truth a moment later.
     #[cfg(test)]
     fn track(&self, id: DeviceId, http: &reqwest::Client, name: Option<&str>, model: Option<&str>) {
-        self.track_as(id, http, name, model, None, Provenance::Settled, false);
+        self.track_as(
+            id,
+            http,
+            name,
+            model,
+            None,
+            Provenance::Settled,
+            false,
+            false,
+        );
     }
 
     /// Track an address entered by hand in Add Player, marking it pinned so it
     /// reconnects on startup even when outside local subnets.
     fn track_pinned(&self, id: DeviceId, http: &reqwest::Client) {
-        self.track_as(id, http, None, None, None, Provenance::Settled, true);
+        self.track_as(id, http, None, None, None, Provenance::Settled, true, false);
         let mut known = self.known.lock().unwrap();
         if known::pin(&mut known, id) {
             known::save(&known);
@@ -5993,6 +6068,7 @@ impl Backend {
                 player.identity,
                 Provenance::Remembered,
                 player.pinned,
+                false,
             );
         }
     }
@@ -6009,23 +6085,14 @@ impl Backend {
         identity: Option<String>,
         provenance: Provenance,
         pinned: bool,
+        enforce_discovery_caps: bool,
     ) {
         let client = Client::with_http(id, http.clone());
         let poll: Arc<Poll> = Arc::default();
         {
             let mut guard = self.registry.lock().unwrap();
-            // A player serves its own art from its own address, which is on
-            // the user's subnet — the space `artwork::permitted` refuses to
-            // dial on a player's say-so. Recorded here, where an address
-            // becomes a player, and under the registry guard because
-            // [`Backend::moved_here`] decides the other half of it — whether
-            // anything is still tracked at an address — while holding that
-            // same guard. Outside it the two interleave and a tracked player
-            // is left unallowed; see the comment there. The allow-list is a
-            // leaf, as `Artwork`'s own locks all are, so holding the registry
-            // over it closes no cycle.
-            self.artwork.remember_player(id.host);
             if let Some(entry) = guard.get_mut(&id) {
+                self.artwork.remember_player(id.host);
                 // Already tracked, so there is nothing to start — but an
                 // announcement is still news where the player had gone quiet:
                 // it is saying it is back, and its poll is sitting out a
@@ -6058,6 +6125,37 @@ impl Backend {
                 }
                 return;
             }
+            if enforce_discovery_caps {
+                if guard.len() >= MAX_TRACKED {
+                    tracing::warn!(
+                        "ignoring an announcement: already tracking {MAX_TRACKED} players"
+                    );
+                    return;
+                }
+                let canonical = id.host.to_canonical();
+                let from_host = guard
+                    .keys()
+                    .filter(|at| at.host.to_canonical() == canonical)
+                    .count();
+                if from_host >= MAX_PER_HOST_TRACKED {
+                    tracing::warn!(
+                        %id,
+                        "ignoring an announcement: already tracking {MAX_PER_HOST_TRACKED} players from that host"
+                    );
+                    return;
+                }
+            }
+            // A player serves its own art from its own address, which is on
+            // the user's subnet — the space `artwork::permitted` refuses to
+            // dial on a player's say-so. Recorded here, where an address
+            // becomes a player, and under the registry guard because
+            // [`Backend::moved_here`] decides the other half of it — whether
+            // anything is still tracked at an address — while holding that
+            // same guard. Outside it the two interleave and a tracked player
+            // is left unallowed; see the comment there. The allow-list is a
+            // leaf, as `Artwork`'s own locks all are, so holding the registry
+            // over it closes no cycle.
+            self.artwork.remember_player(id.host);
             // Seed the row from the announcement so the player appears
             // immediately, named, before the first HTTP round trip finishes.
             guard.insert(
@@ -6270,14 +6368,9 @@ impl Backend {
         let rows: Vec<Device> = {
             let guard = self.registry.lock().unwrap();
 
-            // A follower's row names its leader, so every row needs the others.
-            let names: BTreeMap<DeviceId, String> = guard
-                .iter()
-                .map(|(id, entry)| (*id, entry.view.name.to_string()))
-                .collect();
-            // And whether a card offers grouping depends on the player it
-            // would be grouped with, read under this same guard so that every
-            // row is judged against the one reading of it.
+            // Whether a card offers grouping depends on the player it would be
+            // grouped with, read under this same guard so that every row is
+            // judged against the one reading of it.
             let selected_entry = selected.and_then(|sel| guard.get(&sel));
 
             guard
@@ -6300,11 +6393,15 @@ impl Backend {
                                 "Reconnecting…".into()
                             } else {
                                 let master = sync.master_id();
-                                let who = master
-                                    .and_then(|m| names.get(&m).cloned())
-                                    .or_else(|| master.map(|m| m.host.to_string()))
-                                    .unwrap_or_default();
-                                format!("Following {who}").into()
+                                match master.and_then(|m| guard.get(&m)) {
+                                    Some(leader) => {
+                                        format!("Following {}", leader.view.name).into()
+                                    }
+                                    None => match master {
+                                        Some(m) => format!("Following {}", m.host).into(),
+                                        None => "Following ".into(),
+                                    },
+                                }
                             }
                         }
                         _ => Default::default(),
@@ -6788,7 +6885,16 @@ impl Backend {
     }
 
     fn clear_upgrade_gen(&self, id: DeviceId, generation: Option<u64>) {
-        let was_upgrading = {
+        self.clear_upgrade_gen_with_reachability(id, generation, Some(true));
+    }
+
+    fn clear_upgrade_gen_with_reachability(
+        &self,
+        id: DeviceId,
+        generation: Option<u64>,
+        reachable: Option<bool>,
+    ) {
+        let (was_upgrading, was_active) = {
             let mut registry = self.registry.lock().unwrap();
             let Some(entry) = registry.get_mut(&id) else {
                 return;
@@ -6799,19 +6905,26 @@ impl Backend {
             {
                 return;
             }
-            entry.upgrade_active = None;
-            entry.upgrading.take().is_some()
+            let was_active = entry.upgrade_active.take().is_some();
+            let was_upgrading = entry.upgrading.take().is_some();
+            (was_upgrading, was_active)
         };
         if !was_upgrading {
+            if was_active {
+                self.publish();
+            }
             return;
         }
 
-        // The next status puts the real state back; this only stops the
-        // upgrade's words outliving it.
+        // The next status puts the real state back; this stops the upgrade's
+        // words outliving it without claiming an unresponsive player is
+        // reachable when the watch ended on silence or patience timeout.
         self.update(id, |view| {
             view.upgrading = false;
             view.upgrade_line = slint::SharedString::new();
-            view.reachable = true;
+            if let Some(reachable) = reachable {
+                view.reachable = reachable;
+            }
         });
 
         self.publish_upgrade_strip(None);
@@ -7144,7 +7257,7 @@ impl Backend {
     }
 
     fn publish_queue_menu(&self) {
-        let (title, subtitle, cover, rows) = {
+        let (owner, title, subtitle, cover, rows) = {
             let browsing = self.browsing.lock().unwrap();
             let Some(menu) = &browsing.queue_menu else {
                 return;
@@ -7171,6 +7284,7 @@ impl Backend {
                 .collect();
 
             (
+                browsing.queue_menu_owner,
                 american(menu.heading().unwrap_or_default()),
                 menu.subtitle.clone().unwrap_or_default(),
                 menu.image.clone(),
@@ -7184,19 +7298,9 @@ impl Backend {
         }
 
         let art = self.artwork.clone();
-        // The player the menu came from, not whichever is being browsed — the
-        // same rule `QueueMenuAction` follows when it addresses the action.
-        // The two differ while a selection is settling, and the menu's image
-        // path is relative to the player that served it, so resolving it
-        // against another player's base produced a URL that missed and left
-        // the header without a thumbnail the row behind it was showing.
-        //
-        // Read out, then looked up: a guard in a method chain lives to the end
-        // of the statement, so this held `browsing` while `with_entry` took
-        // `registry`. Two of them at once is what the note on `Backend` says
-        // never to do, and `publish_browse` spells out the shape that avoids
-        // it.
-        let owner = self.browsing.lock().unwrap().queue_menu_owner;
+        // The player the menu came from, read alongside the menu under the
+        // single lock above so owner and cover path always belong to the same
+        // menu without ever holding `browsing` across `registry`.
         let client = owner.and_then(|id| self.with_entry(id, |e| e.client.clone()));
         let cover = cover
             .as_deref()
@@ -7569,7 +7673,7 @@ impl Backend {
                         patch.push((
                             at,
                             TrackData {
-                                id: song.id as i32,
+                                id: i32::try_from(song.id).unwrap_or(-1),
                                 title: song.title.clone().unwrap_or_default(),
                                 artist: song.artist.clone().unwrap_or_default(),
                                 duration: song.duration().unwrap_or_default(),
@@ -8711,7 +8815,7 @@ impl Backend {
                 (
                     id,
                     e.view.name.to_string(),
-                    e.upgrading.is_some() || e.view.upgrading,
+                    e.upgrade_in_flight() || e.view.upgrading,
                 )
             })
         });
@@ -9675,11 +9779,8 @@ impl Backend {
     /// panel washes behind everything at low opacity so the room the music is
     /// in picks up the color of the record. Without artwork there is no
     /// color, and the panel is its ordinary self.
-    fn set_cover(&self, pixels: Option<Pixels>, tint: Option<[u8; 3]>) {
+    fn set_cover(&self, pixels: Option<Pixels>, blurred: Option<Pixels>, tint: Option<[u8; 3]>) {
         let ui = self.ui.clone();
-        // Blurred here, off the UI thread, rather than in the event loop: it
-        // is a decode-sized job and the cover changes on every track.
-        let blurred = pixels.as_ref().and_then(artwork::frosted);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = ui.upgrade() else { return };
             ui.set_cover(pixels.map(slint::Image::from_rgba8).unwrap_or_default());
@@ -10096,13 +10197,13 @@ fn pick(page: &SettingsPage, index: usize) -> Option<Chosen> {
     walk(page, &page.entries, &mut at, index)
 }
 
-/// The screens worth offering, in the order the player listed them.
+/// The sidebar screens offered from `/ui/Configuration`, in the order the
+/// player listed them.
 ///
-/// The two context-menu entries are addressed directly when a row is
-/// right-clicked rather than browsed to, the URL resolver is internal, and the
-/// queue has a pane of its own. Everything else goes in the picker — including
-/// anything a future firmware adds, which is why the fallback keeps the raw
-/// name rather than dropping it.
+/// Only the four top-level destinations (`home`, `presets`, `favourites`,
+/// `search`) go in the sidebar's upper section: context menus and URL resolvers
+/// are internal, the queue has its own pane, Sources is rendered underneath,
+/// and other entries like Recently Played or News live on Home or are empty.
 fn user_screens(config: &bluos::Configuration) -> Vec<(String, String)> {
     // What the official controller actually puts in its sidebar, which is
     // three of these and not the rest: Recently Played and Presets are rows on
@@ -10470,9 +10571,23 @@ fn item_at<'a>(
 /// A list that cannot be read is not a reason to refuse: the save is what was
 /// asked for, and a duplicate is a smaller problem than a button that does
 /// nothing when the player is briefly busy.
-async fn save_preset_once(backend: &Backend, client: &Client, preset: &bluos::screen::Preset) {
+async fn save_preset_once(
+    backend: &Backend,
+    id: DeviceId,
+    client: &Client,
+    preset: &bluos::screen::Preset,
+    on_lane: bool,
+) {
     let Some(url) = preset.url.as_deref() else {
         return;
+    };
+
+    let _ticket = if on_lane {
+        None
+    } else {
+        let mut ticket = backend.write_lane(id).enter();
+        ticket.wait().await;
+        Some(ticket)
     };
 
     if let Ok(held) = client.presets().await
@@ -11043,10 +11158,10 @@ async fn ask_about_firmware(
         .filter(|&master| master != id)
         .and_then(|master| {
             backend.with_entry(master, |e| {
-                let confirmed = e
-                    .sync
-                    .as_ref()
-                    .is_some_and(|s| s.slave_ids().any(|slave| slave == id));
+                let confirmed = !e.upgrade_in_flight()
+                    && e.sync
+                        .as_ref()
+                        .is_some_and(|s| s.slave_ids().any(|slave| slave == id));
                 confirmed.then(|| e.client.clone())
             })
         })
@@ -11157,6 +11272,21 @@ async fn run_search(backend: Backend, query: String, selection: Option<(DeviceId
 /// which is the whole point of the server-driven screens, and why a music
 /// service nobody has heard of still browses and plays.
 async fn run_action(backend: Backend, id: DeviceId, action: bluos::Action, arrive: Arrive) {
+    run_action_inner(backend, id, action, arrive, false).await;
+}
+
+/// Same as [`run_action`], for callers that already hold `backend.write_lane(id)`.
+async fn run_action_on_lane(backend: Backend, id: DeviceId, action: bluos::Action, arrive: Arrive) {
+    run_action_inner(backend, id, action, arrive, true).await;
+}
+
+async fn run_action_inner(
+    backend: Backend,
+    id: DeviceId,
+    action: bluos::Action,
+    arrive: Arrive,
+    on_lane: bool,
+) {
     let Some(client) = backend.with_entry(id, |e| e.client.clone()) else {
         return;
     };
@@ -11306,9 +11436,14 @@ async fn run_action(backend: Backend, id: DeviceId, action: bluos::Action, arriv
         // goes through the same browse endpoint as everything else.
         ActionKind::DeepLink => match uri.as_deref() {
             Some(route) if route.starts_with("/music-service/") => {
-                let service = route.trim_start_matches("/music-service/");
-                let uri =
-                    format!("/ui/BrowseObjects?service={service}&type=BrowseMenu&url=%2FBrowse");
+                let service = route.strip_prefix("/music-service/").unwrap_or_default();
+                let mut url = reqwest::Url::parse("http://player.invalid/ui/BrowseObjects")
+                    .expect("static base URL");
+                url.query_pairs_mut()
+                    .append_pair("service", service)
+                    .append_pair("type", "BrowseMenu")
+                    .append_pair("url", "/Browse");
+                let uri = format!("{}?{}", url.path(), url.query().unwrap_or_default());
                 open_screen(backend, id, uri, Arrive::Deeper).await;
             }
             // A route into the official controller's own pages, which this app
@@ -11416,7 +11551,7 @@ async fn run_action(backend: Backend, id: DeviceId, action: bluos::Action, arriv
                     return;
                 };
 
-                save_preset_once(&backend, &client, &preset).await;
+                save_preset_once(&backend, id, &client, &preset, on_lane).await;
                 refresh_current(backend).await;
             }
 
@@ -11502,7 +11637,7 @@ async fn run_action(backend: Backend, id: DeviceId, action: bluos::Action, arriv
                 // is a string split; the alternative is a nested `if let` in
                 // the arm below, which buries the case that matters.
                 let preset = bluos::screen::preset_to_save(route).unwrap_or_default();
-                save_preset_once(&backend, &client, &preset).await;
+                save_preset_once(&backend, id, &client, &preset, on_lane).await;
                 // The shelf and the Presets screen are both the player's, and
                 // both may now be out of date.
                 if action.refresh_screen {
@@ -11556,7 +11691,7 @@ async fn run_action(backend: Backend, id: DeviceId, action: bluos::Action, arriv
                 // The Manage button on Music Services. What it opens is a list
                 // of the services this player can be signed into, which is
                 // worth drawing; the sign-in form behind each one is not.
-                if uri.contains("%2Fservices") || uri.contains("/services") {
+                if is_services_uri(&uri) {
                     let _ = backend.commands.send(Command::OpenServices {
                         device: id,
                         reload: false,
@@ -11681,44 +11816,36 @@ async fn read_sync(backend: &Backend, id: DeviceId, client: &Client) -> Option<S
     }
 
     // And the address this player left, if it has now shown from the new one
-    // that it is the player that claimed the move. Checked against the claim
-    // itself rather than against the entry, whose identity may have been
-    // replaced by this very answer just above. Taken before the list's own
-    // lock rather than under it: two leaf locks, held one at a time, like
-    // everything else here.
-    let vacated = {
-        let mut vacated = backend.vacated.lock().unwrap();
-        let confirmed = vacated
-            .get(&id)
-            .is_some_and(|(_, claimed)| reported.as_deref() == Some(claimed.as_str()));
-        confirmed
-            .then(|| vacated.remove(&id))
-            .flatten()
-            .map(|(old, _)| old)
-    };
-    // Struck before this address is written down rather than after: out of a
-    // full list that makes room for it, where afterwards the new address would
-    // already have pushed the oldest one off the front for nothing. And before
-    // its first status here, which is what the decoder's last word is carried
-    // to.
-    if let Some(old) = vacated {
-        backend.strike_vacated(old, id);
-    }
+    // that it is the player that claimed the move. Only mutate durable state
+    // while `id` is still tracked so a concurrent `forget(id)` cannot have
+    // other hosts stripped by `strike_vacated` or `known::claim`.
+    let (added, claimed_removed) = if backend.with_entry(id, |_| ()).is_some() {
+        let vacated = {
+            let mut vacated = backend.vacated.lock().unwrap();
+            let confirmed = vacated
+                .get(&id)
+                .is_some_and(|(_, claimed)| reported.as_deref() == Some(claimed.as_str()));
+            confirmed
+                .then(|| vacated.remove(&id))
+                .flatten()
+                .map(|(old, _)| old)
+        };
+        if let Some(old) = vacated
+            && backend.with_entry(id, |_| ()).is_some()
+        {
+            backend.strike_vacated(old, id);
+        }
 
-    // Remembered only now, not when it was adopted: answering /SyncStatus is
-    // what makes an address a player, so a mistyped one is never written down.
-    // And who answered with it, under the same lock and in the same write, so
-    // that the file says who was here when the address next fails to answer.
-    //
-    // And who is no longer anywhere else: any other host the file still
-    // names this player at is an address it has left, by the same evidence a
-    // recorded move waits for above, whether or not a move was ever seen —
-    // see [`known::claim`]. First, for the same reason as the strike above.
-    let added = {
+        // Remembered only now, not when it was adopted: answering /SyncStatus is
+        // what makes an address a player, so a mistyped one is never written down.
+        // And who answered with it, under the same lock and in the same write, so
+        // that the file says who was here when the address next fails to answer.
         let mut known = backend.known.lock().unwrap();
-        let mut changed = reported
+        let before_claim = known.clone();
+        let claimed = reported
             .as_deref()
             .is_some_and(|reported| known::claim(&mut known, id, reported));
+        let mut changed = claimed;
         let added = known::remember(&mut known, id);
         changed |= added;
         if pinned {
@@ -11726,16 +11853,19 @@ async fn read_sync(backend: &Backend, id: DeviceId, client: &Client) -> Option<S
         }
         changed |= known::identify(&mut known, id, reported.as_deref());
         if changed {
-            // Handed over under the lock that changed it, which is where the
-            // order comes from — not from this thread, which is one poller
-            // task of several. Two players answering at the same moment both
-            // read the list and both hand one over, and outside the lock the
-            // shorter of the two can land last: the player it does not mention
-            // is then unknown for the rest of the session, and the list
-            // written on the way out is the one without it.
             known::save(&known);
         }
-        added
+        let claimed_removed = if claimed {
+            before_claim
+                .into_iter()
+                .filter(|prev| !known.iter().any(|cur| cur.id == prev.id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (added, claimed_removed)
+    } else {
+        (false, Vec::new())
     };
 
     // The check at the top is of the moment the answer was folded in, and
@@ -11745,17 +11875,22 @@ async fn read_sync(backend: &Backend, id: DeviceId, client: &Client) -> Option<S
     // Forget is offered. [`Backend::forget`] takes the entry out of the
     // registry before it strikes the file and clears the record of having
     // asked about firmware, so a write here that came after those is followed
-    // by this read, which finds the entry gone, and is undone. Only what this
-    // call wrote: an address a move has taken out of the registry is still
-    // written down on purpose until the move is confirmed — see
-    // [`Backend::vacated`] — and `remember` found it already there. And
-    // where the address is tracked again by now, by a Rescan or typed in
-    // again, the writes stand, as they would for any player that has come
-    // back.
-    if (added || told) && backend.with_entry(id, |_| ()).is_none() {
-        if added {
+    // by this read, which finds the entry gone, and is undone.
+    if (added || !claimed_removed.is_empty() || told) && backend.with_entry(id, |_| ()).is_none() {
+        if added || !claimed_removed.is_empty() {
             let mut known = backend.known.lock().unwrap();
-            if known::forget(&mut known, id) {
+            let mut changed = false;
+            if added {
+                changed |= known::forget(&mut known, id);
+            }
+            for restored in claimed_removed {
+                if !known.iter().any(|k| k.id == restored.id) && known.len() < known::MAX_REMEMBERED
+                {
+                    known.push(restored);
+                    changed = true;
+                }
+            }
+            if changed {
                 known::save(&known);
             }
         }
@@ -11789,12 +11924,6 @@ async fn refresh_current(backend: Backend) {
     // `Replace` and not `Deeper` for a second reason: `Deeper` discards the
     // crumb's query, so refreshing a screen of search results stopped it
     // counting as results and the next search stacked instead of replacing.
-    //
-    // The caller sets `refreshing` to claim the slot, and this releases it on
-    // every path out — including the early return below, which would otherwise
-    // leave the flag set and stop the screen ever refreshing again.
-    let _done = Refreshing(backend.clone());
-
     let Some((id, uri, query)) = ({
         let browsing = backend.browsing.lock().unwrap();
         browsing.trail.last().and_then(|crumb| {
@@ -12990,12 +13119,21 @@ async fn load_cover(backend: Backend, id: DeviceId) {
         .as_deref()
         .and_then(|url| backend.artwork.drawn(url, COVER_SIZE));
 
-    if ready.is_some() {
-        if !backend.is_selected(id) {
+    if let Some(pixels) = ready {
+        let blurred = tokio::task::spawn_blocking({
+            let pixels = pixels.clone();
+            move || artwork::frosted(&pixels)
+        })
+        .await
+        .ok()
+        .flatten();
+        if !backend.is_selected(id)
+            || backend.with_entry(id, |e| e.cover_url.clone()).flatten() != wanted
+        {
             return;
         }
         let tint = wanted.as_deref().and_then(|url| backend.artwork.tint(url));
-        backend.set_cover(ready, tint);
+        backend.set_cover(Some(pixels), blurred, tint);
         return;
     }
 
@@ -13004,7 +13142,7 @@ async fn load_cover(backend: Backend, id: DeviceId) {
     // switching to Bluetooth showed the record that had been playing, which
     // reads as the wrong icon rather than as a picture still loading.
     if backend.is_selected(id) {
-        backend.set_cover(None, None);
+        backend.set_cover(None, None, None);
     }
 
     let pixels = match &wanted {
@@ -13018,8 +13156,21 @@ async fn load_cover(backend: Backend, id: DeviceId) {
     if backend.with_entry(id, |e| e.cover_url.clone()).flatten() != wanted {
         return;
     }
+    let blurred = match pixels.clone() {
+        Some(px) => tokio::task::spawn_blocking(move || artwork::frosted(&px))
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    if !backend.is_selected(id) {
+        return;
+    }
+    if backend.with_entry(id, |e| e.cover_url.clone()).flatten() != wanted {
+        return;
+    }
     let tint = wanted.as_deref().and_then(|url| backend.artwork.tint(url));
-    backend.set_cover(pixels, tint);
+    backend.set_cover(pixels, blurred, tint);
 }
 
 /// Fetch thumbnails for the queue on screen.
@@ -13187,7 +13338,7 @@ async fn read_queue(backend: &Backend, id: DeviceId) -> bool {
                     return false;
                 }
                 let rev = next_queue_rev();
-                entry.queue = Some(queue);
+                entry.queue = Some(Arc::new(queue));
                 entry.queue_base = rev;
                 entry.queue_rev = rev;
             }
@@ -13210,11 +13361,20 @@ async fn read_queue(backend: &Backend, id: DeviceId) -> bool {
 /// read again and the handle jumped. Written on the step, it stays where it is
 /// let go, give or take the step.
 fn on_step(v: f32, bounds: &bluos::settings::Bounds) -> f32 {
+    if !v.is_finite() {
+        return if bounds.min.is_finite() {
+            bounds.min
+        } else {
+            0.0
+        };
+    }
     let v = match bounds.step {
-        Some(step) if step > 0.0 => bounds.min + ((v - bounds.min) / step).round() * step,
+        Some(step) if step.is_finite() && step > 0.0 && bounds.min.is_finite() => {
+            bounds.min + ((v - bounds.min) / step).round() * step
+        }
         _ => v,
     };
-    if bounds.min <= bounds.max {
+    if bounds.min.is_finite() && bounds.max.is_finite() && bounds.min <= bounds.max {
         v.clamp(bounds.min, bounds.max)
     } else {
         v
@@ -13713,7 +13873,13 @@ fn page_belongs(
 /// `from` is how many rows are held, which is also the index of the first one
 /// that is not — the player numbers from zero and `queue_range` is inclusive
 /// at both ends.
-async fn fetch_more_queue(backend: Backend, id: DeviceId, from: u32, pid: Option<u32>) {
+async fn fetch_more_queue(
+    backend: Backend,
+    id: DeviceId,
+    from: u32,
+    pid: Option<u32>,
+    queue_rev: u64,
+) {
     let Some(client) = backend.with_entry(id, |e| e.client.clone()) else {
         backend.browsing.lock().unwrap().fetching_queue = false;
         return;
@@ -13726,24 +13892,28 @@ async fn fetch_more_queue(backend: Backend, id: DeviceId, from: u32, pid: Option
             .queue_range(from, from.saturating_add(QUEUE_WINDOW - 1))
             .await
     };
-    // Cleared before anything else can return, so a failure does not wedge the
-    // list into never asking again.
-    backend.browsing.lock().unwrap().fetching_queue = false;
 
     let more = match read {
         Ok(more) => more,
         Err(e) => {
+            let mut browsing = backend.browsing.lock().unwrap();
+            browsing.fetching_queue = false;
+            browsing.queue_stalled = Some((id, pid, queue_rev));
             tracing::debug!(%id, "could not read more of the queue: {e}");
             return;
         }
     };
 
-    let (grew, had, run) = {
+    let outcome = {
         let mut guard = backend.registry.lock().unwrap();
         let Some(entry) = guard.get_mut(&id) else {
+            backend.browsing.lock().unwrap().fetching_queue = false;
             return;
         };
+        let same_rev = entry.queue_rev == queue_rev;
         let Some(queue) = entry.queue.as_mut() else {
+            drop(guard);
+            backend.browsing.lock().unwrap().fetching_queue = false;
             return;
         };
 
@@ -13756,30 +13926,40 @@ async fn fetch_more_queue(backend: Backend, id: DeviceId, from: u32, pid: Option
             from,
         ) {
             tracing::debug!(%id, "dropping a queue page that no longer fits");
+            Err(same_rev)
+        } else {
+            // How many tracks the queue held before this page, read before the
+            // page is grafted on: it is where the new rows begin, and so where
+            // the walk below starts rather than at track zero.
+            let had = queue.songs.len();
+            let run = backend.thumbnails.load(Ordering::Relaxed);
+            let queue = Arc::make_mut(queue);
+            let room = MAX_QUEUE_SONGS.saturating_sub(queue.songs.len());
+            queue.songs.extend(more.songs.into_iter().take(room));
+            // The player's own count wins: tracks can be added or removed
+            // between one window and the next, and the header reads from this.
+            queue.length = more.length;
+            let len = queue.songs.len();
+            entry.queue_rev = next_queue_rev();
+            Ok((len, had, run))
+        }
+    };
+
+    let (grew, had, run) = match outcome {
+        Ok(grew) => {
+            let mut browsing = backend.browsing.lock().unwrap();
+            browsing.fetching_queue = false;
+            browsing.queue_stalled = None;
+            grew
+        }
+        Err(same_rev) => {
+            let mut browsing = backend.browsing.lock().unwrap();
+            browsing.fetching_queue = false;
+            if same_rev {
+                browsing.queue_stalled = Some((id, pid, queue_rev));
+            }
             return;
         }
-
-        // How many tracks the queue held before this page, read before the
-        // page is grafted on: it is where the new rows begin, and so where the
-        // walk below starts rather than at track zero. Pages are the only
-        // arrival measured this way — a queue edit goes through `fetch_queue`,
-        // which replaces the list and walks the whole of it. See
-        // [`load_thumbnails`].
-        let had = queue.songs.len();
-        // And which run of walks that count belongs to, read under the same
-        // guard rather than where the walk starts. `publish_queue` below builds
-        // up to five hundred rows before the walk is registered, and a status
-        // that re-reads the queue in that gap replaces the list `had` was
-        // counted against. See [`Walk::From`].
-        let run = backend.thumbnails.load(Ordering::Relaxed);
-        let room = MAX_QUEUE_SONGS.saturating_sub(queue.songs.len());
-        queue.songs.extend(more.songs.into_iter().take(room));
-        // The player's own count wins: tracks can be added or removed between
-        // one window and the next, and the header reads from this.
-        queue.length = more.length;
-        let len = queue.songs.len();
-        entry.queue_rev = next_queue_rev();
-        (len, had, run)
     };
 
     tracing::debug!(%id, tracks = grew, "grew the queue");
@@ -13829,7 +14009,8 @@ async fn fetch_queue_buttons_for(backend: Backend, id: DeviceId, generation: u64
     };
 
     match client.screen(&uri).await {
-        Ok(screen) => {
+        Ok(mut screen) => {
+            cap_screen_items(&mut screen);
             {
                 let mut browsing = backend.browsing.lock().unwrap();
                 // Another player chosen or a newer queue-buttons fetch started
@@ -14082,12 +14263,6 @@ async fn follow_entry(
                         .or_else(|| status.title2.clone())
                         .unwrap_or_default()
                         .into();
-                    view.service = status
-                        .service_name
-                        .clone()
-                        .or_else(|| status.service.clone())
-                        .unwrap_or_default()
-                        .into();
                 });
 
                 // After the row is drawn answering, not before: a selection
@@ -14218,7 +14393,12 @@ async fn follow_entry(
                         .refreshing
                         .swap(true, std::sync::atomic::Ordering::AcqRel)
                 {
-                    tokio::spawn(refresh_current(backend.clone()));
+                    let done = Refreshing(backend.clone());
+                    let backend = backend.clone();
+                    tokio::spawn(async move {
+                        let _done = done;
+                        refresh_current(backend).await;
+                    });
                 }
 
                 if backend.is_selected(id) {
@@ -14467,23 +14647,23 @@ async fn run_commands(
                 };
                 let backend = backend.clone();
                 tokio::spawn(async move {
-                    // Checked again before anything is sent: the answer that
-                    // put the offer on screen may be minutes old, and the
-                    // player may have started one of its own in between. The
-                    // route is settled by that check, so the start repeats
-                    // whatever request actually got an answer. What it says is
-                    // not read here: the start asks the same question over the
-                    // same route and refuses a player with nothing to install
-                    // or an install already running.
-                    let (client, member) = match ask_about_firmware(&backend, id).await {
-                        Ok((client, member, _)) => (client, member),
+                    // Checked once before anything is sent: the answer that put
+                    // the offer on screen may be minutes old, and the player
+                    // may have started one of its own in between. Passing the
+                    // `ready` reading straight into `start_upgrade_checked`
+                    // avoids a second `/upgrade?upgrade=check` round trip and
+                    // ensures an unanswered check clears `upgrade_active`
+                    // immediately instead of locking out the player for the
+                    // unanswered-start silence budget.
+                    let (client, member, ready) = match ask_about_firmware(&backend, id).await {
+                        Ok(found) => found,
                         Err(e) => {
                             backend.clear_upgrade_gen(id, Some(generation));
                             say(&backend.ui, format!("could not start the update: {e}"));
                             return;
                         }
                     };
-                    match client.start_upgrade_for(member).await {
+                    match client.start_upgrade_checked(member, &ready).await {
                         Ok(()) => {
                             say(&backend.ui, "Update started — leave the player powered on");
                             follow_upgrade_gen(
@@ -14661,10 +14841,14 @@ async fn run_commands(
             Command::AddPlayer(text) => {
                 let text = text.trim();
                 match text.parse::<DeviceId>() {
-                    Ok(id) => {
+                    Ok(id) if addable_player(id) => {
                         say(&backend.ui, format!("looking for a player at {id}"));
                         backend.track_pinned(id, &http);
                     }
+                    Ok(_) => say(
+                        &backend.ui,
+                        format!("{text:?} is not a usable player address"),
+                    ),
                     Err(_) => say(&backend.ui, format!("{text:?} is not an address")),
                 }
                 continue;
@@ -14734,7 +14918,8 @@ async fn run_commands(
                             let backend = backend.clone();
                             tokio::spawn(async move {
                                 match client.screen(&sources_uri).await {
-                                    Ok(screen) => {
+                                    Ok(mut screen) => {
+                                        cap_screen_items(&mut screen);
                                         let updated = {
                                             let mut browsing = backend.browsing.lock().unwrap();
                                             if backend.still_selected(selection)
@@ -14865,7 +15050,10 @@ async fn run_commands(
                     // is redrawn.
                     let sources_uri = config.uri("sources").unwrap_or("/ui/Sources").to_owned();
                     let sources = match client.screen(&sources_uri).await {
-                        Ok(screen) => Some(screen),
+                        Ok(mut screen) => {
+                            cap_screen_items(&mut screen);
+                            Some(screen)
+                        }
                         Err(e) => {
                             tracing::warn!(%id, uri = %sources_uri, "could not read sources: {e}");
                             None
@@ -15189,7 +15377,8 @@ async fn run_commands(
                 };
                 let backend = backend.clone();
                 tokio::spawn(async move {
-                    match client.screen(&format!("{base}?id={song}")).await {
+                    let sep = if base.contains('?') { '&' } else { '?' };
+                    match client.screen(&format!("{base}{sep}id={song}")).await {
                         Ok(menu) => put_up_menu(&backend, id, selection, menu),
                         Err(e) => {
                             tracing::debug!(%id, "no menu for queue item {song}: {e}");
@@ -15728,10 +15917,19 @@ async fn run_commands(
                 // Nothing to delete on one that was never saved; closing the
                 // editor is the whole of it.
                 let Some((id, opened, alarm)) = editing.filter(|(.., alarm)| *alarm != 0) else {
-                    if let Pane::Alarms(page) = &mut backend.browsing.lock().unwrap().pane {
-                        page.editing = None;
+                    let closed = {
+                        let mut browsing = backend.browsing.lock().unwrap();
+                        if let Pane::Alarms(page) = &mut browsing.pane {
+                            page.editing = None;
+                            page.picking.clear();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if closed {
+                        backend.publish_pane();
                     }
-                    backend.publish_pane();
                     continue;
                 };
                 let Some(client) = backend.with_entry(id, |e| e.client.clone()) else {
@@ -15820,18 +16018,16 @@ async fn run_commands(
             }
 
             Command::QueueMenuAction(at) => {
-                // The player the menu came from, not whichever is selected
-                // now: the lines on it carry that player's own paths. Read
-                // with the line under one lock, as `put_up_menu` writes them,
-                // so the two are always of the same menu.
+                // Taken, not read: once a menu item is activated the menu is
+                // closed, so a second press or stale callback during fade-out
+                // cannot fire the same action twice.
                 let (owner, action) = {
-                    let browsing = backend.browsing.lock().unwrap();
+                    let mut browsing = backend.browsing.lock().unwrap();
                     let action = browsing
                         .queue_menu
-                        .as_ref()
-                        .and_then(|menu| menu.items().nth(at))
-                        .and_then(|item| item.action.clone());
-                    (browsing.queue_menu_owner, action)
+                        .take()
+                        .and_then(|menu| menu.items().nth(at).and_then(|item| item.action.clone()));
+                    (browsing.queue_menu_owner.take(), action)
                 };
                 let Some(id) = owner else {
                     continue;
@@ -15845,7 +16041,7 @@ async fn run_commands(
                     let backend = backend.clone();
                     tokio::spawn(async move {
                         ticket.wait().await;
-                        run_action(backend.clone(), id, action, Arrive::Deeper).await;
+                        run_action_on_lane(backend.clone(), id, action, Arrive::Deeper).await;
                         // Favoriting and deleting both change the queue, and
                         // the player announces neither.
                         fetch_queue(backend, id).await;
@@ -15993,39 +16189,40 @@ async fn run_commands(
             // settings, so the presses the settings pane produces are turned
             // into alarm commands before the settings arm ever sees them.
             Command::OpenStations => {
-                {
-                    let mut browsing = backend.browsing.lock().unwrap();
-                    browsing.show(Pane::Stations(Box::new(StationsPage {
-                        stations: custom::load(),
-                        editing: false,
-                    })));
-                }
-                // Through publish_pane, never the specific publisher: it is
-                // what answers every "this pane is showing" flag, and a pane
-                // opened past it comes up underneath whatever is already on
-                // top of it.
-                backend.publish_pane();
-                // Said as the pane comes up, before anything is typed into it.
-                // A file that cannot be read loads as an empty list, which is
-                // exactly what a first run looks like, so the pane invites a
-                // station to be typed in and then keeps every one of them in
-                // memory and nowhere else. This is the one list nothing else
-                // holds a copy of; it is worth interrupting for, the way the
-                // alarms pane says when a player's alarms would not come.
-                //
-                // What it says is the consequence rather than the cause, because
-                // there are three causes and only one consequence — the file
-                // would not read, there is no config directory on this machine,
-                // or the last write did not land. See [`store::Store::sealed`].
-                // Naming one of them was a guess that happened to be right most
-                // of the time.
-                if custom::sealed() {
-                    say(
-                        &backend.ui,
-                        "Your stations cannot be saved, so anything added here will be gone at \
-                         the next start",
-                    );
-                }
+                let panes = backend.browsing.lock().unwrap().panes;
+                let backend = backend.clone();
+                tokio::spawn(async move {
+                    let stations = tokio::task::spawn_blocking(custom::load)
+                        .await
+                        .unwrap_or_default();
+                    let shown = {
+                        let mut browsing = backend.browsing.lock().unwrap();
+                        if browsing.panes != panes {
+                            false
+                        } else {
+                            browsing.show(Pane::Stations(Box::new(StationsPage {
+                                stations,
+                                editing: false,
+                            })));
+                            true
+                        }
+                    };
+                    if !shown {
+                        return;
+                    }
+                    // Through publish_pane, never the specific publisher: it is
+                    // what answers every "this pane is showing" flag, and a pane
+                    // opened past it comes up underneath whatever is already on
+                    // top of it.
+                    backend.publish_pane();
+                    if custom::sealed() {
+                        say(
+                            &backend.ui,
+                            "Your stations cannot be saved, so anything added here will be gone at \
+                             the next start",
+                        );
+                    }
+                });
                 continue;
             }
 
@@ -16095,6 +16292,13 @@ async fn run_commands(
                         None
                     } else if !custom::playable(url) {
                         Some("A station needs an http or https address".to_owned())
+                    } else if page.stations.iter().any(|kept| kept.url == url) {
+                        Some("That station is already here".to_owned())
+                    } else if page.stations.len() >= custom::MAX_STATIONS {
+                        Some(format!(
+                            "At most {} stations can be kept",
+                            custom::MAX_STATIONS
+                        ))
                     } else if custom::remember(&mut page.stations, &name, url) {
                         custom::save(&page.stations);
                         None
@@ -16355,37 +16559,29 @@ async fn run_commands(
                                 continue;
                             }
                         };
-                        // Except the share configuration, which is a list of
-                        // what is mounted and a button to unmount it. That is
-                        // worth drawing; the page that adds one asks for a
-                        // password and is not.
-                        //
-                        // Both of these are this page's player's, like the
-                        // URL they came from: resolved through its client,
-                        // then read from whoever is selected, they were a
-                        // second player's shares and wireless form under the
-                        // first player's settings.
-                        if url.contains("/sharecfg") {
-                            let _ = backend.commands.send(Command::OpenShares {
-                                device: id,
-                                reload: false,
-                            });
-                            continue;
-                        }
-                        // Joining a wireless network: a list of what the player
-                        // can see and a key to type. All of it is a form, and
-                        // the only reason it ever left the app is that nothing
-                        // here could draw one.
-                        if let Some(path) = url.split_once("://").map(|(_, rest)| rest)
-                            && let Some(path) = path.split_once('/').map(|(_, rest)| rest)
-                            && path.starts_with("wificfg")
-                        {
-                            let _ = backend.commands.send(Command::OpenForm {
-                                device: id,
-                                title: "WiFi".to_owned(),
-                                path: format!("/{path}"),
-                            });
-                            continue;
+                        // Except the share configuration and wireless form,
+                        // matched by exact normalized URL path rather than
+                        // substring checks.
+                        if let Ok(parsed) = reqwest::Url::parse(&url) {
+                            if parsed.path() == "/sharecfg" {
+                                let _ = backend.commands.send(Command::OpenShares {
+                                    device: id,
+                                    reload: false,
+                                });
+                                continue;
+                            }
+                            if parsed.path() == "/wificfg" {
+                                let path = match parsed.query() {
+                                    Some(query) if !query.is_empty() => format!("/wificfg?{query}"),
+                                    _ => "/wificfg".to_owned(),
+                                };
+                                let _ = backend.commands.send(Command::OpenForm {
+                                    device: id,
+                                    title: "WiFi".to_owned(),
+                                    path,
+                                });
+                                continue;
+                            }
                         }
                         let ui = backend.ui.clone();
                         tokio::spawn(async move {
@@ -16480,158 +16676,170 @@ async fn run_commands(
                 // Two of the three below ask the player something, and the
                 // upgrade check in particular is the slowest request it
                 // answers.
-                let backend = backend.clone();
-                tokio::spawn(async move {
-                    match kind {
-                        HelpKind::Web(target) => {
-                            // Absolute for Lenbrook's own site, relative for the
-                            // pages the player serves; image_url knows which.
-                            let url = match &client {
-                                Some(client) => client.image_url(target),
-                                None => (*target).to_owned(),
-                            };
-                            open_in_browser(&backend.ui, url).await;
-                        }
-                        HelpKind::Diagnostics => {
-                            let Some(client) = client else { return };
-                            match client.diagnostics().await {
-                                Ok(facts) if !facts.is_empty() => {
-                                    {
-                                        let mut browsing = backend.browsing.lock().unwrap();
-                                        // With the lock held, for the reason
-                                        // on `Backend::still_selected`.
+                let task = tokio::spawn({
+                    let backend = backend.clone();
+                    async move {
+                        match kind {
+                            HelpKind::Web(target) => {
+                                // Absolute for Lenbrook's own site, relative for the
+                                // pages the player serves; image_url knows which.
+                                let url = match &client {
+                                    Some(client) => client.image_url(target),
+                                    None => (*target).to_owned(),
+                                };
+                                open_in_browser(&backend.ui, url).await;
+                            }
+                            HelpKind::Diagnostics => {
+                                let Some(client) = client else { return };
+                                match client.diagnostics().await {
+                                    Ok(facts) if !facts.is_empty() => {
+                                        {
+                                            let mut browsing = backend.browsing.lock().unwrap();
+                                            // With the lock held, for the reason
+                                            // on `Backend::still_selected`.
+                                            if !selection
+                                                .is_some_and(|(_, n)| backend.still_selected(n))
+                                            {
+                                                return;
+                                            }
+                                            browsing.show(Pane::HelpDetail(
+                                                "Diagnostics".to_owned(),
+                                                facts,
+                                                Whence::Help,
+                                                None,
+                                            ));
+                                        }
+                                        // As above: asking the player takes as
+                                        // long as it takes, and the sidebar is
+                                        // live throughout.
+                                        backend.publish_pane();
+                                    }
+                                    // The page is the player's own HTML, so it can
+                                    // change under us; offer it rather than nothing.
+                                    _ => {
+                                        // Held to the rule the page above is, as
+                                        // the services fallback is: a browser is a
+                                        // window too, and this is the first
+                                        // player's page over the second's name.
                                         if !selection
                                             .is_some_and(|(_, n)| backend.still_selected(n))
                                         {
                                             return;
                                         }
-                                        browsing.show(Pane::HelpDetail(
-                                            "Diagnostics".to_owned(),
-                                            facts,
-                                            Whence::Help,
-                                            None,
+                                        let url =
+                                            client.image_url("/redirectToCp?href=/diagnostics");
+                                        open_in_browser(&backend.ui, url).await;
+                                    }
+                                }
+                            }
+                            HelpKind::Upgrade => {
+                                let Some(client) = client else { return };
+
+                                // Two answers, from two routes, fetched concurrently.
+                                // The page is the player's own words and is what a
+                                // person reads; the check is the machine-readable one,
+                                // and is what decides whether installing is offered.
+                                let (page, ready) = tokio::join!(client.upgrade_check(), async {
+                                    match selected {
+                                        Some(id) => ask_about_firmware(&backend, id)
+                                            .await
+                                            .map(|(_, _, ready)| ready),
+                                        None => client.upgrade_available().await,
+                                    }
+                                });
+
+                                let mut facts = match &page {
+                                    Ok((status, _)) => vec![(
+                                        "Status".to_owned(),
+                                        status.clone().unwrap_or_else(|| {
+                                            "The player did not answer clearly".to_owned()
+                                        }),
+                                    )],
+                                    Err(e) => {
+                                        vec![("Status".to_owned(), format!("could not ask: {e}"))]
+                                    }
+                                };
+
+                                // What it runs now, which the player states on
+                                // /SyncStatus and is the one version known for
+                                // certain. Useful on its own: "up to date" means
+                                // more beside a number than without one.
+                                if let Some(installed) = selected
+                                    .and_then(|id| {
+                                        backend.with_entry(id, |e| {
+                                            e.sync.as_ref().and_then(|s| s.version.clone())
+                                        })
+                                    })
+                                    .flatten()
+                                {
+                                    facts.push(("Installed".to_owned(), installed));
+                                }
+
+                                // Only where the player names one. Nothing is
+                                // known to send it — the official controller reads
+                                // the two flags and discards the rest — so this is
+                                // shown when it turns up and absent otherwise
+                                // rather than reported as missing.
+                                if let Ok(ready) = &ready
+                                    && let Some(offered) = &ready.version
+                                {
+                                    facts.push(("New version".to_owned(), offered.clone()));
+                                }
+
+                                match &ready {
+                                    Ok(ready) if ready.in_progress => {
+                                        facts.push((
+                                            "Installing".to_owned(),
+                                            "An upgrade is running on this player now".to_owned(),
                                         ));
                                     }
-                                    // As above: asking the player takes as
-                                    // long as it takes, and the sidebar is
-                                    // live throughout.
-                                    backend.publish_pane();
+                                    // Nothing said here when one is available: the
+                                    // Install row below says it, and the player's
+                                    // own status line above has already said it
+                                    // too. A third telling is furniture.
+                                    Ok(ready) if ready.available => {}
+                                    Ok(_) => facts.push((
+                                        "Update".to_owned(),
+                                        "The player is up to date".to_owned(),
+                                    )),
+                                    Err(e) => facts
+                                        .push(("Update".to_owned(), format!("could not ask: {e}"))),
                                 }
-                                // The page is the player's own HTML, so it can
-                                // change under us; offer it rather than nothing.
-                                _ => {
-                                    // Held to the rule the page above is, as
-                                    // the services fallback is: a browser is a
-                                    // window too, and this is the first
-                                    // player's page over the second's name.
+
+                                let offer =
+                                    matches!(&ready, Ok(r) if r.available && !r.in_progress);
+
+                                {
+                                    let mut browsing = backend.browsing.lock().unwrap();
+                                    // As for Diagnostics above.
                                     if !selection.is_some_and(|(_, n)| backend.still_selected(n)) {
                                         return;
                                     }
-                                    let url = client.image_url("/redirectToCp?href=/diagnostics");
-                                    open_in_browser(&backend.ui, url).await;
-                                }
-                            }
-                        }
-                        HelpKind::Upgrade => {
-                            let Some(client) = client else { return };
-
-                            // Two answers, from two routes. The page is the
-                            // player's own words and is what a person reads;
-                            // the check is the machine-readable one, and is
-                            // what decides whether installing is offered.
-                            let page = client.upgrade_check().await;
-                            // Routed the same way the install will be, so the
-                            // page cannot offer an Install for a player the
-                            // start would then refuse to reach.
-                            let ready = match selected {
-                                Some(id) => ask_about_firmware(&backend, id)
-                                    .await
-                                    .map(|(_, _, ready)| ready),
-                                None => client.upgrade_available().await,
-                            };
-
-                            let mut facts = match &page {
-                                Ok((status, _)) => vec![(
-                                    "Status".to_owned(),
-                                    status.clone().unwrap_or_else(|| {
-                                        "The player did not answer clearly".to_owned()
-                                    }),
-                                )],
-                                Err(e) => {
-                                    vec![("Status".to_owned(), format!("could not ask: {e}"))]
-                                }
-                            };
-
-                            // What it runs now, which the player states on
-                            // /SyncStatus and is the one version known for
-                            // certain. Useful on its own: "up to date" means
-                            // more beside a number than without one.
-                            if let Some(installed) = selected
-                                .and_then(|id| {
-                                    backend.with_entry(id, |e| {
-                                        e.sync.as_ref().and_then(|s| s.version.clone())
-                                    })
-                                })
-                                .flatten()
-                            {
-                                facts.push(("Installed".to_owned(), installed));
-                            }
-
-                            // Only where the player names one. Nothing is
-                            // known to send it — the official controller reads
-                            // the two flags and discards the rest — so this is
-                            // shown when it turns up and absent otherwise
-                            // rather than reported as missing.
-                            if let Ok(ready) = &ready
-                                && let Some(offered) = &ready.version
-                            {
-                                facts.push(("New version".to_owned(), offered.clone()));
-                            }
-
-                            match &ready {
-                                Ok(ready) if ready.in_progress => {
-                                    facts.push((
-                                        "Installing".to_owned(),
-                                        "An upgrade is running on this player now".to_owned(),
+                                    // The offer goes up as part of the page and
+                                    // names the player checked, so it cannot
+                                    // outlive this page or be read for another.
+                                    browsing.show(Pane::HelpDetail(
+                                        "Upgrade Check".to_owned(),
+                                        facts,
+                                        Whence::Help,
+                                        selected.filter(|_| offer),
                                     ));
                                 }
-                                // Nothing said here when one is available: the
-                                // Install row below says it, and the player's
-                                // own status line above has already said it
-                                // too. A third telling is furniture.
-                                Ok(ready) if ready.available => {}
-                                Ok(_) => facts.push((
-                                    "Update".to_owned(),
-                                    "The player is up to date".to_owned(),
-                                )),
-                                Err(e) => {
-                                    facts.push(("Update".to_owned(), format!("could not ask: {e}")))
-                                }
+                                // And this one waits on two round trips.
+                                backend.publish_pane();
                             }
-
-                            let offer = matches!(&ready, Ok(r) if r.available && !r.in_progress);
-
-                            {
-                                let mut browsing = backend.browsing.lock().unwrap();
-                                // As for Diagnostics above.
-                                if !selection.is_some_and(|(_, n)| backend.still_selected(n)) {
-                                    return;
-                                }
-                                // The offer goes up as part of the page and
-                                // names the player checked, so it cannot
-                                // outlive this page or be read for another.
-                                browsing.show(Pane::HelpDetail(
-                                    "Upgrade Check".to_owned(),
-                                    facts,
-                                    Whence::Help,
-                                    selected.filter(|_| offer),
-                                ));
-                            }
-                            // And this one waits on two round trips.
-                            backend.publish_pane();
                         }
                     }
                 });
+                if matches!(kind, HelpKind::Upgrade)
+                    && let Some(prev) = backend
+                        .upgrade_check_task
+                        .lock()
+                        .unwrap()
+                        .replace(task.abort_handle())
+                {
+                    prev.abort();
+                }
                 continue;
             }
 
@@ -17335,7 +17543,7 @@ async fn run_commands(
                     let backend = backend.clone();
                     tokio::spawn(async move {
                         ticket.wait().await;
-                        run_action(backend.clone(), id, action, Arrive::Deeper).await;
+                        run_action_on_lane(backend.clone(), id, action, Arrive::Deeper).await;
                         // Every one of these changes the queue, and the player
                         // reports none of them: clearing keeps the same queue
                         // id, and turning a mode on changes only what the next
@@ -17493,8 +17701,10 @@ async fn run_commands(
 
             Command::WebAction(at) => {
                 enum Press {
-                    /// A page with a form on it, filled in here.
-                    Form(String, String),
+                    /// A service's sign-in form; needs no write lane.
+                    ServiceForm(String, String),
+                    /// The "Add share" form, queued behind any pending unmount.
+                    ShareForm(String, String),
                     Remove(String, String),
                 }
 
@@ -17507,9 +17717,9 @@ async fn run_commands(
                         continue;
                     };
                     let press = match browsing.pane.web() {
-                        Some(WebPage::Services(services)) => services
-                            .get(at)
-                            .map(|service| Press::Form(service.name.clone(), service.href.clone())),
+                        Some(WebPage::Services(services)) => services.get(at).map(|service| {
+                            Press::ServiceForm(service.name.clone(), service.href.clone())
+                        }),
                         Some(WebPage::Shares { action, shares }) => match shares.get(at) {
                             // A share, and the form that unmounts it.
                             Some(share) => action
@@ -17517,7 +17727,7 @@ async fn run_commands(
                                 .map(|action| Press::Remove(action, share.field.clone())),
                             // Past the last share is the row that adds one,
                             // which asks for a server and a password.
-                            None => Some(Press::Form(
+                            None => Some(Press::ShareForm(
                                 "Network shares".to_owned(),
                                 "/sharecfg?noheader=1".to_owned(),
                             )),
@@ -17526,6 +17736,17 @@ async fn run_commands(
                     };
                     (id, press)
                 };
+                let Some(press) = press else {
+                    continue;
+                };
+                if let Press::ServiceForm(title, path) = press {
+                    let _ = backend.commands.send(Command::OpenForm {
+                        device: id,
+                        title,
+                        path,
+                    });
+                    continue;
+                }
                 let Some(client) = backend.with_entry(id, |e| e.client.clone()) else {
                     continue;
                 };
@@ -17538,14 +17759,14 @@ async fn run_commands(
                 tokio::spawn(async move {
                     ticket.wait().await;
                     match press {
-                        Some(Press::Form(title, path)) => {
+                        Press::ShareForm(title, path) => {
                             let _ = backend.commands.send(Command::OpenForm {
                                 device: id,
                                 title,
                                 path,
                             });
                         }
-                        Some(Press::Remove(action, field)) => {
+                        Press::Remove(action, field) => {
                             match client
                                 .remove_shares(&action, std::slice::from_ref(&field))
                                 .await
@@ -17562,14 +17783,14 @@ async fn run_commands(
                                 }
                             }
                         }
-                        None => {}
+                        Press::ServiceForm(..) => unreachable!(),
                     }
                 });
                 continue;
             }
 
             Command::NowPlayingInfo => {
-                let Some(id) = *backend.selected.lock().unwrap() else {
+                let Some((id, selection)) = backend.selection() else {
                     continue;
                 };
                 let Some(client) = backend.with_entry(id, |e| e.client.clone()) else {
@@ -17596,11 +17817,18 @@ async fn run_commands(
                 let backend = backend.clone();
                 tokio::spawn(async move {
                     match client.screen(&uri).await {
-                        Ok(menu) => {
+                        Ok(mut menu) => {
+                            cap_screen_items(&mut menu);
+                            if !backend.still_selected(selection) {
+                                return;
+                            }
                             let action = menu.items().find_map(|item| {
                                 let action = item.action.as_ref()?;
-                                (action.result_type.as_deref() == Some("BriefInfo"))
-                                    .then(|| action.clone())
+                                (matches!(
+                                    action.kind,
+                                    ActionKind::Browse | ActionKind::ContextBrowse
+                                ) && action.result_type.as_deref() == Some("BriefInfo"))
+                                .then(|| action.clone())
                             });
                             match action {
                                 Some(action) => {
@@ -17645,10 +17873,10 @@ async fn run_commands(
                     .with_entry(id, |e| {
                         e.queue
                             .as_ref()
-                            .map(|q| (q.songs.len() as u32, q.length, q.id))
+                            .map(|q| (q.songs.len() as u32, q.length, q.id, e.queue_rev))
                     })
                     .flatten();
-                let Some((held, total, pid)) = held else {
+                let Some((held, total, pid, queue_rev)) = held else {
                     continue;
                 };
                 if held >= total || held as usize >= MAX_QUEUE_SONGS {
@@ -17656,12 +17884,14 @@ async fn run_commands(
                 }
                 {
                     let mut browsing = backend.browsing.lock().unwrap();
-                    if browsing.fetching_queue {
+                    if browsing.fetching_queue
+                        || browsing.queue_stalled == Some((id, pid, queue_rev))
+                    {
                         continue;
                     }
                     browsing.fetching_queue = true;
                 }
-                tokio::spawn(fetch_more_queue(backend.clone(), id, held, pid));
+                tokio::spawn(fetch_more_queue(backend.clone(), id, held, pid, queue_rev));
                 continue;
             }
 
@@ -17973,25 +18203,35 @@ async fn run_commands(
                                 // page asked for by number repeats the sort
                                 // options above it, and a shelf after the list
                                 // is not where the list goes on.
-                                let arriving = more.take_page();
-                                let brought = arriving.len();
-                                put_page(&mut crumb.screen, arriving, false);
-                                let total_items = crumb.screen.items().count();
-                                let onward = next_after_page(
-                                    &next,
-                                    pointed.or(counted),
-                                    brought,
-                                    total_items,
-                                    &mut crumb.seen_cursors,
-                                );
-                                tracing::debug!(
-                                    %id,
-                                    brought,
-                                    total = had + brought,
-                                    stopping = onward.is_none(),
-                                    "grew the screen"
-                                );
-                                crumb.screen.next = onward;
+                                if crumb.screen.window().is_none() {
+                                    // A screen with no sections has nowhere for
+                                    // `put_page` to graft rows; drop the cursor
+                                    // so unique `<nextLink>` values cannot loop.
+                                    crumb.screen.next = None;
+                                } else {
+                                    let held_before = crumb.screen.items().count();
+                                    let room = MAX_SCREEN_ITEMS.saturating_sub(held_before);
+                                    let mut arriving = more.take_page();
+                                    arriving.truncate(room);
+                                    let brought = arriving.len();
+                                    put_page(&mut crumb.screen, arriving, false);
+                                    let total_items = held_before + brought;
+                                    let onward = next_after_page(
+                                        &next,
+                                        pointed.or(counted),
+                                        brought,
+                                        total_items,
+                                        &mut crumb.seen_cursors,
+                                    );
+                                    tracing::debug!(
+                                        %id,
+                                        brought,
+                                        total = had + brought,
+                                        stopping = onward.is_none(),
+                                        "grew the screen"
+                                    );
+                                    crumb.screen.next = onward;
+                                }
                             }
                             backend.publish_browse();
                             // The page's rows reach the task following the
@@ -18408,11 +18648,15 @@ async fn run_commands(
                     .collect();
 
                 tokio::spawn(async move {
+                    let mut set = tokio::task::JoinSet::new();
                     for client in clients {
-                        if let Err(e) = client.pause().await {
-                            tracing::debug!("pause all: {e}");
-                        }
+                        set.spawn(async move {
+                            if let Err(e) = client.pause().await {
+                                tracing::debug!("pause all: {e}");
+                            }
+                        });
                     }
+                    while set.join_next().await.is_some() {}
                 });
                 continue;
             }
@@ -18531,11 +18775,49 @@ fn launch_browser(url: String) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The URL, if it is something a browser is for: http or https, with a host.
+/// Whether an address typed into Add Player is a usable unicast player
+/// destination. Loopback remains allowed for local demo/test players, while
+/// port 0, unspecified, multicast, broadcast, and IPv4 link-local (IMDS/APIPA)
+/// addresses are rejected.
+fn addable_player(id: DeviceId) -> bool {
+    let host = id.host.to_canonical();
+    let bad_v4 = matches!(
+        host,
+        std::net::IpAddr::V4(v4) if v4.is_broadcast() || v4.is_link_local()
+    );
+    id.port != 0 && !host.is_unspecified() && !host.is_multicast() && !bad_v4
+}
+
+/// Whether `uri` points to the player's `/services` page, either directly or
+/// via `/redirectToCp?href=...`.
+fn is_services_uri(uri: &str) -> bool {
+    let Ok(base) = reqwest::Url::parse("http://player.invalid") else {
+        return false;
+    };
+    let Ok(parsed) = base.join(uri) else {
+        return false;
+    };
+    if parsed.path() == "/services" {
+        return true;
+    }
+    if parsed.path() == "/redirectToCp"
+        && let Some((_, href)) = parsed.query_pairs().find(|(k, _)| k == "href")
+        && let Ok(target) = base.join(&href)
+    {
+        return target.path() == "/services";
+    }
+    false
+}
+
+/// The URL, if it is something a browser is for: http or https, with a host
+/// and no embedded userinfo.
 fn web_page(url: &str) -> Option<reqwest::Url> {
-    reqwest::Url::parse(url)
-        .ok()
-        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+    reqwest::Url::parse(url).ok().filter(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.host_str().is_some()
+            && u.username().is_empty()
+            && u.password().is_none()
+    })
 }
 
 #[cfg(test)]
@@ -22535,7 +22817,6 @@ mod tests {
             title: "So What".into(),
             artist: "Miles Davis".into(),
             album: "Kind of Blue".into(),
-            service: "LocalMusic".into(),
             reachable: true,
             role: "".into(),
             in_group: false,
@@ -23884,6 +24165,7 @@ mod selection_tests {
             queue_reads: Arc::new(AtomicU64::new(0)),
             queue_buttons_gen: Arc::new(AtomicU64::new(0)),
             queue_buttons_task: Arc::default(),
+            upgrade_check_task: Arc::default(),
             refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             orders: Arc::new(Mutex::new(order::Orders::new())),
             decoded: Arc::default(),
@@ -24052,7 +24334,7 @@ mod selection_tests {
         let store = |status: &mut bluos::Status| {
             let mut guard = backend.registry.lock().unwrap();
             let entry = guard.get_mut(&player.id()).expect("in the registry");
-            entry.queue = Some(queue.clone());
+            entry.queue = Some(Arc::new(queue.clone()));
             take_status(entry, status, None);
         };
         let drawn = || {
@@ -24122,7 +24404,7 @@ mod selection_tests {
                 let mut guard = backend.registry.lock().unwrap();
                 let entry = guard.get_mut(&id).expect("in the registry");
                 entry.status = None;
-                entry.queue = Some(queue.clone());
+                entry.queue = Some(Arc::new(queue.clone()));
                 take_status(entry, &mut paused, heard.as_ref());
                 let status = entry.status.as_ref().expect("stored");
                 (
@@ -24299,7 +24581,7 @@ mod selection_tests {
         let set = |status: &bluos::Status| {
             let mut guard = backend.registry.lock().unwrap();
             let entry = guard.get_mut(&player.id()).expect("in the registry");
-            entry.queue = Some(queue.clone());
+            entry.queue = Some(Arc::new(queue.clone()));
             entry.status = Some(status.clone());
         };
 
@@ -26891,6 +27173,7 @@ mod selection_tests {
     /// no browser is opened for it.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unreadable_form_returns_to_the_settings_page_it_was_opened_on() {
+        let _browser = watching_the_browser().await;
         let (backend, first, _) = two_players().await;
         backend.browsing.lock().unwrap().pane =
             Pane::Settings(first.id(), vec![SettingsPage::default()]);
@@ -26907,6 +27190,10 @@ mod selection_tests {
         .await;
         tokio::time::sleep(SETTLED).await;
         assert_eq!(settings_owner(&backend), Some(first.id()));
+        assert!(
+            OPENED_IN_BROWSER.lock().unwrap().is_empty(),
+            "an off-player form address must never fall back to opening a browser"
+        );
     }
 
     /// A context menu with one line on it.
@@ -28382,7 +28669,7 @@ mod selection_tests {
             .unwrap()
             .get_mut(&here)
             .expect("the player was just added")
-            .queue = Some(bluos::Queue {
+            .queue = Some(Arc::new(bluos::Queue {
             length: DEPARTED,
             songs: (0..DEPARTED)
                 .map(|id| bluos::QueueSong {
@@ -28391,7 +28678,7 @@ mod selection_tests {
                 })
                 .collect(),
             ..Default::default()
-        });
+        }));
 
         // And somebody else, tracked at another address, about to announce
         // from this one. Put in by hand rather than tracked: `track_as` starts
@@ -28614,7 +28901,7 @@ mod selection_tests {
             .unwrap()
             .get_mut(&player.id())
             .unwrap()
-            .queue = Some(bluos::Queue::default());
+            .queue = Some(Arc::new(bluos::Queue::default()));
         tokio::time::sleep(QUEUE_RETRY + SETTLED).await;
         assert_eq!(asked(&player, "/Playlist"), 1);
     }
@@ -30491,10 +30778,10 @@ mod selection_tests {
             let mut registry = backend.registry.lock().unwrap();
             let entry = registry.get_mut(&zone.id()).unwrap();
             entry.identity = Some(identity.clone());
-            entry.queue = Some(bluos::Queue {
+            entry.queue = Some(Arc::new(bluos::Queue {
                 length: 3,
                 ..Default::default()
-            });
+            }));
         }
         let client = backend.with_entry(zone.id(), |e| e.client.clone()).unwrap();
         read_sync(&backend, zone.id(), &client)
@@ -32740,6 +33027,7 @@ mod selection_tests {
             Some(identity.clone()),
             Provenance::Settled,
             false,
+            false,
         );
         backend.moved_here(&identity, id_b);
         backend.track_as(
@@ -32750,6 +33038,7 @@ mod selection_tests {
             Some(identity.clone()),
             Provenance::Settled,
             false,
+            false,
         );
         backend.moved_here(&identity, id_a);
         backend.track_as(
@@ -32759,6 +33048,7 @@ mod selection_tests {
             None,
             Some(identity),
             Provenance::Settled,
+            false,
             false,
         );
 
@@ -33243,7 +33533,8 @@ mod selection_tests {
     }
 
     /// Cycling repeat when `<repeat>255</repeat>` was received must not
-    /// overflow `u8` arithmetic.
+    /// overflow `u8` arithmetic and must transition from `Repeat::Off` to
+    /// `Repeat::All` (`state=0`).
     #[tokio::test(flavor = "multi_thread")]
     async fn cycle_repeat_handles_max_u8_without_overflow() {
         let (backend, first, _second) = two_players().await;
@@ -33260,6 +33551,274 @@ mod selection_tests {
             asked(&first, "/Repeat") >= 1
         })
         .await;
+        assert!(
+            first.asked().iter().any(|req| req == "/Repeat?state=0"),
+            "repeat=255 should map to Off and cycle to All (state=0), got {:?}",
+            first.asked()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_more_stalls_on_error_and_empty_page_until_queue_changes() {
+        let (backend, first, _second) = two_players().await;
+        choose(&backend, &first).await;
+        until("initial queue read", || asked(&first, "/Playlist") >= 1).await;
+
+        // Seed a partial queue (10 of 100 tracks) so QueueMore wants another page.
+        let initial_rev = next_queue_rev();
+        {
+            let mut reg = backend.registry.lock().unwrap();
+            let entry = reg.get_mut(&first.id()).unwrap();
+            entry.queue = Some(Arc::new(bluos::Queue {
+                id: Some(42),
+                length: 100,
+                songs: (0..10)
+                    .map(|id| bluos::QueueSong {
+                        id,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }));
+            entry.queue_base = initial_rev;
+            entry.queue_rev = initial_rev;
+        }
+        let before = asked(&first, "/Playlist");
+        // Serve an empty page (does not advance pagination) and send QueueMore twice.
+        first.serve("/Playlist", r#"<playlist id="42" length="100"></playlist>"#);
+        let _ = backend.commands.send(Command::QueueMore);
+        until("first QueueMore request", || {
+            asked(&first, "/Playlist") == before + 1
+        })
+        .await;
+        until("fetching_queue clears and stalls", || {
+            let b = backend.browsing.lock().unwrap();
+            !b.fetching_queue && b.queue_stalled == Some((first.id(), Some(42), initial_rev))
+        })
+        .await;
+
+        // Subsequent QueueMore triggers on the same queue revision must not fire.
+        let _ = backend.commands.send(Command::QueueMore);
+        let _ = backend.commands.send(Command::QueueMore);
+        tokio::time::sleep(SETTLED).await;
+        assert_eq!(
+            asked(&first, "/Playlist"),
+            before + 1,
+            "stalled queue pagination must not loop on repeated QueueMore commands"
+        );
+
+        // Once the queue revision changes (e.g. queue replaced), paging resumes.
+        let next_rev = next_queue_rev();
+        {
+            let mut reg = backend.registry.lock().unwrap();
+            let entry = reg.get_mut(&first.id()).unwrap();
+            entry.queue_rev = next_rev;
+        }
+        let _ = backend.commands.send(Command::QueueMore);
+        until("QueueMore resumes after queue revision change", || {
+            asked(&first, "/Playlist") == before + 2
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn browse_more_stops_on_sectionless_screen() {
+        let (backend, first, _second) = two_players().await;
+        choose(&backend, &first).await;
+
+        first.serve(
+            "/next-page",
+            r#"<screen><nextLink>/next-page-2</nextLink><list><item title="One"/></list></screen>"#,
+        );
+        {
+            let mut browsing = backend.browsing.lock().unwrap();
+            browsing.device = Some(first.id());
+            browsing.trail = vec![Crumb {
+                uri: "/empty".to_owned(),
+                screen: bluos::Screen {
+                    next: Some("/next-page".to_owned()),
+                    ..Default::default()
+                },
+                query: None,
+                page: 0,
+                seen_cursors: Default::default(),
+            }];
+            browsing.moved_on();
+        }
+
+        let _ = backend.commands.send(Command::BrowseMore);
+        until("sectionless screen drops next cursor", || {
+            let b = backend.browsing.lock().unwrap();
+            !b.fetching_more && b.current().is_some_and(|s| s.next.is_none())
+        })
+        .await;
+        assert_eq!(asked(&first, "/next-page"), 1);
+        assert_eq!(asked(&first, "/next-page-2"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discovery_rejects_port_zero_caps_per_host_and_retire_canonicalizes_v6() {
+        install_tls_provider();
+        let http = reqwest::Client::new();
+        let (backend, _rx) = backend(&http);
+        let record = bluos::lsdp::Record {
+            class: (0, 1),
+            txt: BTreeMap::from([("name".to_owned(), "Speaker".to_owned())]),
+        };
+
+        // Port 0 is rejected.
+        let zero = DeviceId::new(std::net::Ipv4Addr::new(192, 0, 2, 1), 0);
+        backend.adopt_local(zero, &record, None, &http);
+        assert!(backend.with_entry(zero, |_| ()).is_none());
+
+        // One host cannot adopt more than MAX_PER_HOST_TRACKED players.
+        let host = std::net::Ipv4Addr::new(192, 0, 2, 50);
+        for offset in 0..(MAX_PER_HOST_TRACKED + 4) as u16 {
+            let id = DeviceId::new(host, 11000 + offset);
+            backend.adopt_local(id, &record, None, &http);
+        }
+        let tracked_on_host = backend
+            .registry
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|at| at.host == std::net::IpAddr::V4(host))
+            .count();
+        assert_eq!(tracked_on_host, MAX_PER_HOST_TRACKED);
+
+        // Retiring one zone on a host must keep artwork allowed if another
+        // zone remains on the IPv4-mapped IPv6 spelling of the same host.
+        let v4 = DeviceId::new(std::net::Ipv4Addr::new(192, 0, 2, 77), 11000);
+        let v6_mapped = DeviceId::new(
+            std::net::Ipv4Addr::new(192, 0, 2, 77).to_ipv6_mapped(),
+            11010,
+        );
+        add_row(&backend, v4, &http, true);
+        add_row(&backend, v6_mapped, &http, true);
+        backend.artwork.remember_player(v4.host);
+        {
+            let mut reg = backend.registry.lock().unwrap();
+            backend.retire(&mut reg, v4);
+        }
+        assert!(
+            backend
+                .artwork
+                .offered("http://192.0.2.77:11010/Artwork?a=1")
+                .is_some(),
+            "canonical match must keep artwork allowed while mapped zone remains"
+        );
+        {
+            let mut reg = backend.registry.lock().unwrap();
+            backend.retire(&mut reg, v6_mapped);
+        }
+        assert!(
+            backend
+                .artwork
+                .offered("http://192.0.2.77:11010/Artwork?a=1")
+                .is_none(),
+            "artwork allow-list entry goes once the last zone on that host is retired"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_menu_action_consumes_menu_so_it_runs_once() {
+        let (backend, first, _second) = two_players().await;
+        choose(&backend, &first).await;
+        let menu = bluos::screen::parse(ONE_LINE_MENU).unwrap();
+        let (_, selection) = backend.selection().unwrap();
+        put_up_menu(&backend, first.id(), selection, menu);
+
+        let _ = backend.commands.send(Command::QueueMenuAction(0));
+        let _ = backend.commands.send(Command::QueueMenuAction(0));
+        until("delete runs", || asked(&first, "/Delete") == 1).await;
+        tokio::time::sleep(SETTLED).await;
+        assert_eq!(
+            asked(&first, "/Delete"),
+            1,
+            "second QueueMenuAction must be ignored after the menu was taken"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_current_does_not_clear_follow_entry_refreshing_slot() {
+        let (backend, first, _second) = two_players().await;
+        choose(&backend, &first).await;
+
+        backend.refreshing.store(true, Ordering::Release);
+        refresh_current(backend.clone()).await;
+        assert!(
+            backend.refreshing.load(Ordering::Acquire),
+            "a direct mutation refresh_current must not clear follow_entry's refreshing flag"
+        );
+        backend.refreshing.store(false, Ordering::Release);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn upgrade_in_flight_blocks_grouping_and_silent_clear_keeps_unreachable() {
+        let (backend, first, second) = two_players().await;
+        let gen_id = backend.begin_upgrade(first.id()).expect("starts upgrade");
+        assert!(
+            backend
+                .with_entry(first.id(), |e| not_grouping(e, first.id()))
+                .unwrap()
+                .contains("installing an update")
+        );
+        let rows = backend.player_rows(Some(second.id())).0;
+        let first_idx = backend
+            .registry
+            .lock()
+            .unwrap()
+            .keys()
+            .position(|k| *k == first.id())
+            .expect("first player in registry");
+        assert!(!rows[first_idx].groupable);
+
+        // Simulate showing upgrade progress, then timing out on silence:
+        // reachability must become false rather than falsely claiming true.
+        backend.show_upgrade(first.id(), &bluos::upgrade::Progress::default());
+        backend.clear_upgrade_gen_with_reachability(first.id(), Some(gen_id), Some(false));
+        assert_eq!(
+            backend.with_entry(first.id(), |e| (e.view.upgrading, e.view.reachable)),
+            Some((false, false))
+        );
+    }
+
+    #[test]
+    fn hardening_helpers_validate_urls_addresses_services_and_steps() {
+        // web_page rejects userinfo (RV-027)
+        assert!(web_page("https://user:pass@example.com/").is_none());
+        assert!(web_page("http://user@192.0.2.1/").is_none());
+
+        // addable_player allows loopback & LAN, rejects port 0 / unspecified / multicast / broadcast / link-local
+        assert!(addable_player("127.0.0.1:11000".parse().unwrap()));
+        assert!(addable_player("192.0.2.10:11000".parse().unwrap()));
+        assert!(!addable_player("192.0.2.10:0".parse().unwrap()));
+        assert!(!addable_player("0.0.0.0:11000".parse().unwrap()));
+        assert!(!addable_player("224.0.0.1:11000".parse().unwrap()));
+        assert!(!addable_player("255.255.255.255:11000".parse().unwrap()));
+        assert!(!addable_player("169.254.169.254:80".parse().unwrap()));
+
+        // is_services_uri matches exact path or redirectToCp href path, not spoofed substrings
+        assert!(is_services_uri("/services?noheader=1"));
+        assert!(is_services_uri(
+            "/redirectToCp?href=%2Fservices%3Fnoheader%3D1%26schemaVersion%3D35"
+        ));
+        assert!(!is_services_uri("/other?next=/services"));
+        assert!(!is_services_uri("/services-evil"));
+        assert!(!is_services_uri(
+            "/redirectToCp?href=%2Fevil%3Fx%3D%2Fservices"
+        ));
+
+        // on_step guards non-finite values and bounds
+        let bad = bluos::settings::Bounds {
+            min: f32::NAN,
+            max: f32::INFINITY,
+            step: Some(f32::NAN),
+            min_range: None,
+            units: None,
+        };
+        assert_eq!(on_step(f32::NAN, &bad), 0.0);
+        assert_eq!(on_step(5.0, &bad), 5.0);
     }
 }
 
@@ -33371,7 +33930,7 @@ mod thumbnail_tests {
             .unwrap()
             .get_mut(&player.id())
             .expect("the player was just added")
-            .queue = Some(queue_of(PAST_THE_CACHE));
+            .queue = Some(Arc::new(queue_of(PAST_THE_CACHE)));
 
         // The first one has rows to build: nothing has been drawn yet.
         backend.publish_queue();
@@ -33459,12 +34018,14 @@ mod thumbnail_tests {
         // So does a page of tracks.
         {
             let mut registry = backend.registry.lock().unwrap();
-            let queue = registry
-                .get_mut(&player.id())
-                .expect("the player is still there")
-                .queue
-                .as_mut()
-                .expect("the queue is still there");
+            let queue = Arc::make_mut(
+                registry
+                    .get_mut(&player.id())
+                    .expect("the player is still there")
+                    .queue
+                    .as_mut()
+                    .expect("the queue is still there"),
+            );
             queue.songs.push(bluos::QueueSong {
                 id: PAST_THE_CACHE,
                 image: Some(format!("/Artwork?album={PAST_THE_CACHE}")),
@@ -33632,7 +34193,7 @@ mod thumbnail_tests {
             .unwrap()
             .get_mut(&player.id())
             .expect("the player was just added")
-            .queue = Some(queue_of_covers());
+            .queue = Some(Arc::new(queue_of_covers()));
         // Slow enough that the loader is certainly still walking the list when
         // the newer one takes the number.
         player.delay("/Artwork", Duration::from_millis(100));
@@ -33734,10 +34295,10 @@ mod thumbnail_tests {
         let entry = registry
             .get_mut(&player.id())
             .expect("the player was just added");
-        entry.queue = Some(bluos::Queue {
+        entry.queue = Some(Arc::new(bluos::Queue {
             id: Some(7),
             ..queue_of(tracks)
-        });
+        }));
         entry.status = Some(playing(0));
     }
 
@@ -33998,7 +34559,7 @@ mod thumbnail_tests {
             .unwrap()
             .get_mut(&player.id())
             .expect("the player was just added")
-            .queue = Some(queue_of_covers());
+            .queue = Some(Arc::new(queue_of_covers()));
         // A player that takes the request and then says nothing for longer
         // than anybody is willing to wait, which is the case the permits are
         // held through.
@@ -34075,7 +34636,7 @@ mod thumbnail_tests {
             .unwrap()
             .get_mut(&player.id())
             .expect("the player was just added")
-            .queue = Some(queue_of_covers());
+            .queue = Some(Arc::new(queue_of_covers()));
 
         // The page that just arrived is the last ten tracks of it.
         let had = COVERS as usize - 10;
@@ -34148,7 +34709,7 @@ mod thumbnail_tests {
             .unwrap()
             .get_mut(&player.id())
             .expect("the player was just added")
-            .queue = Some(queue_of_covers());
+            .queue = Some(Arc::new(queue_of_covers()));
 
         backend.walk_queue(player.id(), Walk::Whole);
         assert_eq!(
@@ -34222,7 +34783,7 @@ mod thumbnail_tests {
             .unwrap()
             .get_mut(&player.id())
             .expect("the player was just added")
-            .queue = Some(bluos::Queue {
+            .queue = Some(Arc::new(bluos::Queue {
             id: Some(8),
             length: WHOLE,
             songs: (0..HELD)
@@ -34233,7 +34794,7 @@ mod thumbnail_tests {
                 })
                 .collect(),
             ..Default::default()
-        });
+        }));
 
         let (holding, held) = std::sync::mpsc::channel::<()>();
         let (release, released) = std::sync::mpsc::channel::<()>();
@@ -34245,11 +34806,15 @@ mod thumbnail_tests {
         });
         held.recv().expect("the gap is open");
 
+        let queue_rev = backend
+            .with_entry(player.id(), |e| e.queue_rev)
+            .unwrap_or(0);
         let paging = tokio::spawn(fetch_more_queue(
             backend.clone(),
             player.id(),
             HELD,
             Some(8),
+            queue_rev,
         ));
 
         // The page is grafted under the registry guard that also takes the
@@ -34276,7 +34841,7 @@ mod thumbnail_tests {
             .unwrap()
             .get_mut(&player.id())
             .expect("the player is still tracked")
-            .queue = Some(queue_of(RE_READ));
+            .queue = Some(Arc::new(queue_of(RE_READ)));
         backend.thumbnails.fetch_add(1, Ordering::Relaxed);
 
         let _ = release.send(());
@@ -34328,7 +34893,7 @@ mod thumbnail_tests {
             .unwrap()
             .get_mut(&player.id())
             .expect("the player was just added")
-            .queue = Some(queue_of_covers());
+            .queue = Some(Arc::new(queue_of_covers()));
 
         // Off the runtime's own threads so the wait below can block: the
         // handle is what lets the start spawn its walk from there, as the
@@ -34417,7 +34982,7 @@ mod thumbnail_tests {
             .unwrap()
             .get_mut(&player.id())
             .expect("the player was just added")
-            .queue = Some(queue_of_covers());
+            .queue = Some(Arc::new(queue_of_covers()));
         // Slow enough that the page below certainly arrives mid-walk, which is
         // the whole case: a player serving covers in a couple of hundred
         // milliseconds is still near the top of a long queue when the user
@@ -34432,12 +34997,14 @@ mod thumbnail_tests {
         const PAGE: u32 = 10;
         {
             let mut registry = backend.registry.lock().unwrap();
-            let queue = registry
-                .get_mut(&player.id())
-                .expect("the player is still there")
-                .queue
-                .as_mut()
-                .expect("the queue is still there");
+            let queue = Arc::make_mut(
+                registry
+                    .get_mut(&player.id())
+                    .expect("the player is still there")
+                    .queue
+                    .as_mut()
+                    .expect("the queue is still there"),
+            );
             queue
                 .songs
                 .extend((COVERS..COVERS + PAGE).map(|id| bluos::QueueSong {
@@ -35267,7 +35834,7 @@ mod thumbnail_tests {
             .unwrap()
             .get_mut(&player.id())
             .expect("the player was just added")
-            .queue = Some(queue_of_covers());
+            .queue = Some(Arc::new(queue_of_covers()));
         // A player that takes the request and then says nothing, so no walk
         // ever reaches the end of its own rows: what is still registered is
         // what was kept rather than what happened not to have finished.
@@ -35397,7 +35964,7 @@ mod thumbnail_tests {
             .unwrap()
             .get_mut(&player.id())
             .expect("the player was just added")
-            .queue = Some(bluos::Queue::default());
+            .queue = Some(Arc::new(bluos::Queue::default()));
 
         // Twenty pages, which is seventeen more than the list keeps.
         const PAGE: u32 = 10;
@@ -35411,12 +35978,14 @@ mod thumbnail_tests {
         for page in 0..PAGES {
             let had = {
                 let mut registry = backend.registry.lock().unwrap();
-                let queue = registry
-                    .get_mut(&player.id())
-                    .expect("the player is still there")
-                    .queue
-                    .as_mut()
-                    .expect("the queue is still there");
+                let queue = Arc::make_mut(
+                    registry
+                        .get_mut(&player.id())
+                        .expect("the player is still there")
+                        .queue
+                        .as_mut()
+                        .expect("the queue is still there"),
+                );
                 let had = queue.songs.len();
                 queue
                     .songs

@@ -174,7 +174,6 @@ export global Icons {
     out property <image> muted: @image-url("icons/volume-x.svg");
 
     out property <image> queue: @image-url("icons/list-music.svg");
-    out property <image> browse: @image-url("icons/library-big.svg");
     out property <image> search: @image-url("icons/search.svg");
     out property <image> forward: @image-url("icons/chevron-right.svg");
     out property <image> back: @image-url("icons/chevron-left.svg");
@@ -270,10 +269,7 @@ export global Icons {
     out property <image> secret: @image-url("icons/lock.svg");
     out property <image> close: @image-url("icons/x.svg");
 
-    // Not drawn anywhere in the window. `audio-lines` is the glyph the
-    // application icon is built from, and it is kept here so that the icon in
-    // the launcher and the icons in the window are traceably the same set —
-    // and so the next person to touch desktop/*.svg can find the original
-    // rather than reverse-engineering the paths out of it.
+    // The app's brand glyph (`audio-lines`), matching the desktop launcher
+    // icon and drawn in the sidebar header.
     out property <image> brand: @image-url("icons/audio-lines.svg");
 }

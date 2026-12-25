@@ -285,10 +285,15 @@ enum FormRedirect {
 /// [`Client::submit_form`] so off-player OAuth redirects can be returned to
 /// the caller instead of being followed or rejected as transport errors.
 fn no_redirect_http_client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
-        .build()
+        .build()?;
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 /// Decide what a `Location` header returned by a form submission points at.
@@ -897,7 +902,17 @@ impl Client {
     /// upgrade nobody can watch.
     pub async fn start_upgrade_for(&self, member: Option<crate::DeviceId>) -> Result<()> {
         let ready = self.upgrade_available_for(member).await?;
+        self.start_upgrade_checked(member, &ready).await
+    }
 
+    /// Start an upgrade using an [`crate::upgrade::Availability`] reading
+    /// already obtained over the same `(self, member)` route, refusing unless
+    /// an update is available and none is already running.
+    pub async fn start_upgrade_checked(
+        &self,
+        member: Option<crate::DeviceId>,
+        ready: &crate::upgrade::Availability,
+    ) -> Result<()> {
         if ready.in_progress {
             return Err(Error::Refused(
                 "an upgrade is already running on this player".to_owned(),
@@ -984,6 +999,16 @@ impl Client {
         values: &std::collections::BTreeMap<String, String>,
         pressed: &crate::forms::Submit,
     ) -> Result<FormReply> {
+        if !form.post
+            && form
+                .fields
+                .iter()
+                .any(|f| f.kind == crate::forms::Kind::Password)
+        {
+            return Err(Error::Refused(
+                "refusing to send a password in a GET query string".to_owned(),
+            ));
+        }
         let body = form_body(form, values, pressed);
         let url = self.web_url(&form.action)?;
         let mut current = reqwest::Url::parse(&url).map_err(|_| Error::OffPlayer {
@@ -1610,7 +1635,10 @@ async fn explanation(mut response: reqwest::Response) -> String {
     let mut buffer = Vec::new();
     while buffer.len() < ENOUGH {
         match response.chunk().await {
-            Ok(Some(chunk)) => buffer.extend_from_slice(&chunk),
+            Ok(Some(chunk)) => {
+                let take = (ENOUGH - buffer.len()).min(chunk.len());
+                buffer.extend_from_slice(&chunk[..take]);
+            }
             _ => break,
         }
     }
@@ -1656,11 +1684,12 @@ fn is_bidi_control(c: char) -> bool {
     )
 }
 
-fn strip_terminal_controls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len().min(256));
+fn strip_terminal_controls_bounded(text: &str, limit: usize) -> (String, bool) {
+    let mut out = String::with_capacity(text.len().min(limit));
+    let mut truncated = false;
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        match c {
+        let visible = match c {
             '\x1b' => match chars.peek().copied() {
                 Some('[') => {
                     chars.next();
@@ -1670,6 +1699,7 @@ fn strip_terminal_controls(text: &str) -> String {
                             break;
                         }
                     }
+                    continue;
                 }
                 Some(']' | 'P' | 'X' | '^' | '_') => {
                     chars.next();
@@ -1683,11 +1713,13 @@ fn strip_terminal_controls(text: &str) -> String {
                             break;
                         }
                     }
+                    continue;
                 }
                 Some(next) if (' '..='~').contains(&next) => {
                     chars.next();
+                    continue;
                 }
-                _ => {}
+                _ => continue,
             },
             '\u{009b}' => {
                 for next in chars.by_ref() {
@@ -1695,6 +1727,7 @@ fn strip_terminal_controls(text: &str) -> String {
                         break;
                     }
                 }
+                continue;
             }
             '\u{009d}' | '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
                 while let Some(next) = chars.next() {
@@ -1706,13 +1739,23 @@ fn strip_terminal_controls(text: &str) -> String {
                         break;
                     }
                 }
+                continue;
             }
-            '\r' | '\n' | '\t' => out.push(' '),
-            c if c.is_control() || is_bidi_control(c) => {}
-            c => out.push(c),
+            '\r' | '\n' | '\t' => ' ',
+            c if c.is_control() || is_bidi_control(c) => continue,
+            c => c,
+        };
+        if out.is_empty() && visible.is_whitespace() {
+            continue;
+        }
+        if out.len() + visible.len_utf8() <= limit {
+            out.push(visible);
+        } else if !visible.is_whitespace() {
+            truncated = true;
+            break;
         }
     }
-    out
+    (out, truncated)
 }
 
 /// The head of a response, for an error message.
@@ -1724,16 +1767,13 @@ fn strip_terminal_controls(text: &str) -> String {
 /// overrides are stripped so a player body cannot forge terminal output.
 fn snippet(body: &str) -> String {
     const LIMIT: usize = 240;
-    let clean = strip_terminal_controls(body);
-    let clean = clean.trim();
-    if clean.len() <= LIMIT {
-        return clean.to_owned();
+    let (clean, truncated) = strip_terminal_controls_bounded(body, LIMIT);
+    let clean = clean.trim_end();
+    if truncated {
+        format!("{clean}…")
+    } else {
+        clean.to_owned()
     }
-    let end = (0..=LIMIT)
-        .rev()
-        .find(|i| clean.is_char_boundary(*i))
-        .unwrap_or(0);
-    format!("{}…", clean[..end].trim())
 }
 
 /// A long-poll on one player's `/Status`.
@@ -2845,5 +2885,47 @@ mod tests {
         let raw =
             "  \x1b[31merror\x1b[0m: \x1b]0;title\x07bad\u{202E}value\x00\x7f\u{009b}2J\nok  ";
         assert_eq!(snippet(raw), "error: badvalue ok");
+
+        // A body of exactly 240 visible bytes plus trailing whitespace is not
+        // truncated; one non-whitespace byte past 240 triggers the ellipsis.
+        let exact = format!("{}   \n\t", "a".repeat(240));
+        assert_eq!(snippet(&exact), "a".repeat(240));
+        let over = format!("{}  b{}", "a".repeat(239), "x".repeat(10_000));
+        assert_eq!(snippet(&over), format!("{}…", "a".repeat(239)));
+    }
+
+    #[tokio::test]
+    async fn submit_form_refuses_get_with_password_field() {
+        let client = Client::with_http(
+            DeviceId::new(std::net::Ipv4Addr::LOCALHOST, 11000),
+            http_client().unwrap(),
+        );
+        let form = crate::forms::Form {
+            action: "/credentials".to_owned(),
+            post: false,
+            fields: vec![crate::forms::Field {
+                name: "password".to_owned(),
+                kind: crate::forms::Kind::Password,
+                ..Default::default()
+            }],
+            hidden: Default::default(),
+            submits: Vec::new(),
+        };
+        let pressed = crate::forms::Submit {
+            name: "login".to_owned(),
+            label: "Login".to_owned(),
+        };
+        let err = client
+            .submit_form(
+                &form,
+                &std::collections::BTreeMap::from([("password".to_owned(), "secret".to_owned())]),
+                &pressed,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Refused(_)),
+            "unexpected error: {err:?}"
+        );
     }
 }

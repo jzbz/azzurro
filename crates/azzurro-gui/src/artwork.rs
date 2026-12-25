@@ -236,11 +236,11 @@ pub fn allowed_by(players: &Players, url: &reqwest::Url) -> bool {
 ///
 /// A public destination (`permitted(next)`) is always allowed here — DNS names
 /// are still restricted to public addresses by [`Guarded`]. A redirect onto an
-/// adopted player's private IP is allowed only when the original request in
+/// adopted player's private IP is allowed only when every prior hop in
 /// `previous` already targeted that exact same literal player IP (for example,
 /// a player's `/Artwork` on port 11000 redirecting to its own library service
-/// on another port). A remote CDN or a different player cannot redirect onto a
-/// speaker.
+/// on another port). A remote CDN, a different player, or a chain that bounced
+/// through an external host cannot redirect onto a speaker.
 pub fn redirect_allowed(players: &Players, previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
     if next.as_str().len() > MAX_URL || !matches!(next.scheme(), "http" | "https") {
         return false;
@@ -251,17 +251,35 @@ pub fn redirect_allowed(players: &Players, previous: &[reqwest::Url], next: &req
     let Some(next_addr) = next.host_str().and_then(literal_address) else {
         return false;
     };
-    let origin_addr = previous
-        .first()
-        .and_then(|u| u.host_str())
-        .and_then(literal_address);
-    origin_addr == Some(next_addr) && players.lock().unwrap().contains(&next_addr)
+    !previous.is_empty()
+        && previous
+            .iter()
+            .all(|u| u.host_str().and_then(literal_address) == Some(next_addr))
+        && players.lock().unwrap().contains(&next_addr)
 }
 
 /// Whether `addr` is globally routable (not loopback, unspecified, or private).
 pub fn is_public_address(addr: std::net::IpAddr) -> bool {
     let addr = addr.to_canonical();
     !(addr.is_loopback() || addr.is_unspecified() || is_private(addr))
+}
+
+/// Keep only globally routable addresses from a DNS resolution result, or fail
+/// if every resolved address was non-public.
+fn filter_public_addrs(
+    host: &str,
+    addrs: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> std::result::Result<Vec<std::net::SocketAddr>, String> {
+    let kept: Vec<std::net::SocketAddr> = addrs
+        .into_iter()
+        .filter(|found| is_public_address(found.ip()))
+        .collect();
+    if kept.is_empty() {
+        return Err(format!(
+            "{host} resolves only to addresses art is not fetched from"
+        ));
+    }
+    Ok(kept)
 }
 
 /// The artwork client's resolver: the system's, restricting DNS names strictly
@@ -282,15 +300,8 @@ impl reqwest::dns::Resolve for Guarded {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(async move {
             let host = name.as_str();
-            let kept: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, 0))
-                .await?
-                .filter(|found| is_public_address(found.ip()))
-                .collect();
-            if kept.is_empty() {
-                return Err(
-                    format!("{host} resolves only to addresses art is not fetched from").into(),
-                );
-            }
+            let resolved = tokio::net::lookup_host((host, 0)).await?;
+            let kept = filter_public_addrs(host, resolved)?;
             Ok(Box::new(kept.into_iter()) as reqwest::dns::Addrs)
         })
     }
@@ -453,10 +464,12 @@ struct Key {
 /// is dropped and the network asked. The same failure on bytes just fetched
 /// means the cover itself cannot be read, and asking again would only fail
 /// again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum Source {
     Disk,
-    Network,
+    /// Freshly fetched over the network; the shared flag ensures only the
+    /// first waiter that decodes these bytes writes them to the disk cache.
+    Network(Arc<std::sync::atomic::AtomicBool>),
 }
 
 /// What one trip for a URL's bytes ends with: the bytes and where they came
@@ -505,6 +518,9 @@ impl Drop for Fetching<'_> {
 /// out by the thirty-odd now-playing sleeves a long evening brings.
 struct Decoded {
     entries: LruCache<Key, Pixels>,
+    /// Reusable lookup key so `cached`/`drawn` avoid allocating a `String`
+    /// on every cover probe.
+    probe: Key,
     /// What the entries' pixels come to, kept as they arrive and leave rather
     /// than added up when asked.
     bytes: usize,
@@ -514,6 +530,10 @@ impl Decoded {
     fn new() -> Self {
         Self {
             entries: LruCache::unbounded(),
+            probe: Key {
+                url: String::new(),
+                size: 0,
+            },
             bytes: 0,
         }
     }
@@ -540,11 +560,21 @@ impl Decoded {
         }
     }
 
-    fn peek(&self, key: &Key) -> Option<&Pixels> {
-        self.entries.peek(key)
+    fn peek_str(&mut self, url: &str, size: u32) -> Option<&Pixels> {
+        self.probe.url.clear();
+        self.probe.url.push_str(url);
+        self.probe.size = size;
+        self.entries.peek(&self.probe)
     }
 
-    /// The entry at `key`, moved to the back of the line for eviction.
+    /// The entry at `(url, size)`, moved to the back of the line for eviction.
+    fn touch_str(&mut self, url: &str, size: u32) -> Option<&Pixels> {
+        self.probe.url.clear();
+        self.probe.url.push_str(url);
+        self.probe.size = size;
+        self.entries.get(&self.probe)
+    }
+
     fn touch(&mut self, key: &Key) -> Option<&Pixels> {
         self.entries.get(key)
     }
@@ -683,6 +713,8 @@ pub struct Artwork {
     /// Covers written since the process started. Every [`PRUNE_EVERY`] of them
     /// buys a look at the directory; see [`DISK_CACHE_FILES`].
     written: std::sync::atomic::AtomicUsize,
+    /// Guard so at most one background `prune` runs at a time.
+    pruning: Arc<std::sync::atomic::AtomicBool>,
     /// How many rows have asked [`Self::cached`] what is decoded.
     ///
     /// The other side of [`Landing::arrivals`]: every one of those is a turn
@@ -753,6 +785,7 @@ impl Artwork {
         Self {
             http,
             written: std::sync::atomic::AtomicUsize::new(0),
+            pruning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             peeks: std::sync::atomic::AtomicU64::new(0),
             probes: std::sync::atomic::AtomicU64::new(0),
             players,
@@ -779,6 +812,7 @@ impl Artwork {
         Self {
             http,
             written: std::sync::atomic::AtomicUsize::new(0),
+            pruning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             peeks: std::sync::atomic::AtomicU64::new(0),
             probes: std::sync::atomic::AtomicU64::new(0),
             players,
@@ -818,11 +852,12 @@ impl Artwork {
     pub fn cached(&self, url: &str, size: u32) -> Option<Pixels> {
         self.peeks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let key = Key {
-            url: url.to_owned(),
-            size,
-        };
-        self.decoded.memory.lock().unwrap().peek(&key).cloned()
+        self.decoded
+            .memory
+            .lock()
+            .unwrap()
+            .peek_str(url, size)
+            .cloned()
     }
 
     /// What is already decoded, for a cover on show or wanted: it counts as a
@@ -843,11 +878,12 @@ impl Artwork {
     pub fn drawn(&self, url: &str, size: u32) -> Option<Pixels> {
         self.peeks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let key = Key {
-            url: url.to_owned(),
-            size,
-        };
-        self.decoded.memory.lock().unwrap().touch(&key).cloned()
+        self.decoded
+            .memory
+            .lock()
+            .unwrap()
+            .touch_str(url, size)
+            .cloned()
     }
 
     /// Count each of `covers` as drawn, in one turn of the lock, and say how
@@ -1197,7 +1233,11 @@ impl Artwork {
         let mut refetched = false;
         let decoded = loop {
             let (bytes, from) = self.bytes(url).await?;
-            let raw = (from == Source::Network).then(|| Arc::clone(&bytes));
+            let is_disk = matches!(from, Source::Disk);
+            let network_claim = match &from {
+                Source::Network(claimed) => Some((Arc::clone(&bytes), Arc::clone(claimed))),
+                Source::Disk => None,
+            };
 
             // Decoding a large JPEG is tens of milliseconds and would otherwise
             // occupy an async worker doing nothing else. The permit is held
@@ -1220,6 +1260,12 @@ impl Artwork {
             // and a result handed back through the join alone is a result the
             // aborted caller drops on the floor. See [`Landing`].
             let permit = Arc::clone(&self.decoding).acquire_owned().await.ok()?;
+            // Another caller for the same `(url, size)` may have finished
+            // decoding while we waited for a permit.
+            if let Some(hit) = self.drawn(url, size) {
+                drop(permit);
+                break hit;
+            }
             let landing = Arc::clone(&self.decoded);
             let keeping = url.to_owned();
             let out = tokio::task::spawn_blocking(move || {
@@ -1236,12 +1282,14 @@ impl Artwork {
 
             match out {
                 Some(decoded) => {
-                    if let Some(raw) = raw {
+                    if let Some((raw, claimed)) = network_claim
+                        && !claimed.swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
                         self.cache_on_disk(url, raw).await;
                     }
                     break decoded;
                 }
-                None if from == Source::Disk && !refetched => {
+                None if is_disk && !refetched => {
                     refetched = true;
                     self.discard(url).await;
                 }
@@ -1405,7 +1453,7 @@ impl Artwork {
         // cover costs nothing to refuse.
         if response
             .content_length()
-            .is_some_and(|n| n as usize > MAX_BYTES)
+            .is_some_and(|n| n > MAX_BYTES as u64)
         {
             tracing::debug!(url, "artwork is implausibly large; skipping");
             return None;
@@ -1416,11 +1464,14 @@ impl Artwork {
         // actually holds: asking for the whole body first and measuring it
         // afterwards means the oversized body is already in memory, which is
         // the thing being guarded against.
-        let mut bytes: Vec<u8> = Vec::new();
+        let initial_cap = response.content_length().map_or(0, |n| {
+            usize::try_from(n).unwrap_or(usize::MAX).min(256 * 1024)
+        });
+        let mut bytes: Vec<u8> = Vec::with_capacity(initial_cap);
         loop {
             match response.chunk().await {
                 Ok(Some(chunk)) => {
-                    if bytes.len() + chunk.len() > MAX_BYTES {
+                    if chunk.len() > MAX_BYTES - bytes.len() {
                         tracing::debug!(url, "artwork kept growing past the limit; dropping it");
                         return None;
                     }
@@ -1436,7 +1487,10 @@ impl Artwork {
         if !looks_like_an_image(&bytes) {
             tracing::debug!(url, "reply does not look like an image");
         }
-        Some((Arc::new(bytes), Source::Network))
+        Some((
+            Arc::new(bytes),
+            Source::Network(Arc::new(std::sync::atomic::AtomicBool::new(false))),
+        ))
     }
 
     /// Persist decoded cover bytes to the disk cache.
@@ -1477,8 +1531,20 @@ impl Artwork {
         if let Ok(Err(e)) = written {
             tracing::debug!("could not cache artwork: {e}");
         }
-        if let Some(dir) = sweep {
-            tokio::task::spawn_blocking(move || prune(&dir));
+        if let Some(dir) = sweep
+            && !self.pruning.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let pruning = Arc::clone(&self.pruning);
+            tokio::task::spawn_blocking(move || {
+                struct Reset(Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        self.0.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _reset = Reset(pruning);
+                prune(&dir);
+            });
         }
     }
 }
@@ -1582,8 +1648,11 @@ pub fn frosted(pixels: &Pixels) -> Option<Pixels> {
     /// rather than a soft-focus photograph.
     const SIGMA: f32 = 20.0;
 
-    let source =
-        image::RgbaImage::from_raw(pixels.width(), pixels.height(), pixels.as_bytes().to_vec())?;
+    let source = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+        pixels.width(),
+        pixels.height(),
+        pixels.as_bytes(),
+    )?;
     // `resize` with a proper filter rather than `thumbnail`: nearest-ish
     // downsampling aliases the sleeve's hard edges into the small image, and
     // the blur then spreads the aliasing around instead of removing it.
@@ -1752,10 +1821,32 @@ mod tests {
         use reqwest::dns::Resolve;
         let name = |host: &str| host.parse::<reqwest::dns::Name>().unwrap();
 
+        let err = Guarded
+            .resolve(name("localhost"))
+            .await
+            .err()
+            .expect("the loopback, reached by name, must be refused");
         assert!(
-            Guarded.resolve(name("localhost")).await.is_err(),
-            "the loopback, reached by name"
+            err.to_string()
+                .contains("resolves only to addresses art is not fetched from"),
+            "unexpected resolver error: {err}"
         );
+    }
+
+    #[test]
+    fn filter_public_addrs_drops_private_and_keeps_public() {
+        let sa = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+
+        let err = filter_public_addrs("internal.test", [sa("127.0.0.1:0"), sa("192.168.1.5:0")])
+            .unwrap_err();
+        assert!(err.contains("resolves only to addresses art is not fetched from"));
+
+        let kept = filter_public_addrs(
+            "mixed.test",
+            [sa("127.0.0.1:0"), sa("151.101.1.1:0"), sa("10.0.0.1:0")],
+        )
+        .expect("public address survives");
+        assert_eq!(kept, vec![sa("151.101.1.1:0")]);
     }
 
     #[test]
@@ -1795,6 +1886,17 @@ mod tests {
             &players,
             &[url("http://192.168.1.155:11000/Artwork?service=Local")],
             &url("http://192.168.1.155:11080/library/cover.jpg"),
+        ));
+        // A speaker redirecting to an external CDN that then bounces back onto
+        // that same speaker must be rejected: every prior hop must stay on the
+        // speaker's own literal IP.
+        assert!(!redirect_allowed(
+            &players,
+            &[
+                url("http://192.168.1.155:11000/Artwork?service=Local"),
+                url("https://cdn.example/bounce.jpg"),
+            ],
+            &url("http://192.168.1.155:11000/Volume?level=100"),
         ));
         // Public CDN-to-CDN redirects remain allowed.
         assert!(redirect_allowed(
@@ -2732,26 +2834,87 @@ mod tests {
 
     #[test]
     fn animated_webp_is_rejected_before_decoding() {
-        // Minimal RIFF/WEBP with VP8X animation flag (0x02), 4x4 canvas, and an
-        // ANIM chunk — enough for WebPDecoder::new to recognize an animated WebP.
+        // Control: encode a genuine 4x4 static WebP and prove this build
+        // decodes static WebP cleanly.
+        let mut static_webp = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 40, 60, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut static_webp),
+                image::ImageFormat::WebP,
+            )
+            .expect("encodes static WebP");
+        assert!(
+            decode(&static_webp, 72).is_some(),
+            "static WebP control must decode so the rejection below proves the animation guard"
+        );
+
+        // Extract the encoded VP8L/VP8 bitstream chunk from the static WebP so
+        // the animated container below carries a real, decodable frame.
+        let mut pos = 12usize;
+        let mut frame_chunk: Option<&[u8]> = None;
+        while pos + 8 <= static_webp.len() {
+            let fourcc = &static_webp[pos..pos + 4];
+            let len =
+                u32::from_le_bytes(static_webp[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let end = pos + 8 + len;
+            let padded = end + (len & 1);
+            if fourcc == b"VP8L" || fourcc == b"VP8 " {
+                frame_chunk = Some(&static_webp[pos..padded.min(static_webp.len())]);
+                break;
+            }
+            pos = padded;
+        }
+        let frame_chunk = frame_chunk.expect("static WebP contains a VP8L or VP8 chunk");
+
         let mut payload = Vec::new();
         payload.extend_from_slice(b"WEBP");
-        // VP8X chunk (10 bytes): flags=0x02 (animation), reserved=0, w-1=3, h-1=3
+        // VP8X chunk (10 bytes): flags=0x12 (animation | alpha), w-1=3, h-1=3
         payload.extend_from_slice(b"VP8X");
         payload.extend_from_slice(&10u32.to_le_bytes());
-        payload.extend_from_slice(&[0x02, 0, 0, 0, 3, 0, 0, 3, 0, 0]);
+        payload.extend_from_slice(&[0x12, 0, 0, 0, 3, 0, 0, 3, 0, 0]);
         // ANIM chunk (6 bytes): bg color + loop count
         payload.extend_from_slice(b"ANIM");
         payload.extend_from_slice(&6u32.to_le_bytes());
         payload.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        // ANMF chunk: 16-byte frame header + real bitstream chunk
+        let mut anmf = Vec::with_capacity(16 + frame_chunk.len());
+        anmf.extend_from_slice(&[
+            0, 0, 0, // frame x / 2
+            0, 0, 0, // frame y / 2
+            3, 0, 0, // frame width - 1
+            3, 0, 0, // frame height - 1
+            100, 0, 0, // duration ms
+            0, // blending/disposal flags
+        ]);
+        anmf.extend_from_slice(frame_chunk);
+        payload.extend_from_slice(b"ANMF");
+        payload.extend_from_slice(&(anmf.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&anmf);
+        if anmf.len() % 2 == 1 {
+            payload.push(0);
+        }
 
-        let mut webp = Vec::new();
-        webp.extend_from_slice(b"RIFF");
-        webp.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        webp.extend_from_slice(&payload);
+        let mut animated_webp = Vec::new();
+        animated_webp.extend_from_slice(b"RIFF");
+        animated_webp.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        animated_webp.extend_from_slice(&payload);
+
+        // Confirm the animated WebP is genuinely decodable by `image` when not
+        // blocked by our `has_animation()` check.
+        let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&animated_webp))
+            .expect("valid animated WebP container");
+        assert!(decoder.has_animation());
+        assert!(
+            image::ImageReader::new(std::io::Cursor::new(&animated_webp))
+                .with_guessed_format()
+                .expect("format guessed")
+                .decode()
+                .is_ok(),
+            "animated WebP fixture must be genuinely decodable so decode() rejection is non-vacuous"
+        );
 
         assert!(
-            decode(&webp, 72).is_none(),
+            decode(&animated_webp, 72).is_none(),
             "animated WebP must be rejected before frame decoding"
         );
     }
@@ -3243,6 +3406,31 @@ mod tests {
         for h in parked {
             h.abort();
         }
+    }
+
+    /// Concurrent callers awaiting the same uncached network URL at different
+    /// sizes must persist the fetched bytes to disk only once.
+    #[tokio::test]
+    async fn concurrent_waiters_write_a_network_cover_to_disk_once() {
+        let dir = scratch("art-single-disk-write");
+        let art = Arc::new(art_in(&dir));
+        let server = serving(vec![png_of(64, 64)], Duration::from_millis(80)).await;
+        let url = format!("http://{}/Artwork?album=SharedWrite", server.addr);
+
+        let (a, b, c) = tokio::join!(art.get(&url, 72), art.get(&url, 232), art.get(&url, 720),);
+        assert!(a.is_some() && b.is_some() && c.is_some());
+        assert_eq!(
+            server.served.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one HTTP fetch shared across all three sizes"
+        );
+        assert_eq!(
+            art.written.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only the first successful decoder should write the cover to disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

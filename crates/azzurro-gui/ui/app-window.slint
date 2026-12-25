@@ -1,6 +1,6 @@
 import { ListView, ComboBox, LineEdit, Slider, Switch } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
-import { Icon, IconButton, SmoothCircle, SmoothRing, PillButton, Segmented, Scrubber, ClockRoom, Level, Panel, Artwork, Badge, WideButton, TimeField, DayPicker, EmptyState, Modal } from "widgets.slint";
+import { Icon, IconButton, SmoothCircle, SmoothRing, PillButton, Scrubber, ClockRoom, Level, Panel, Artwork, Badge, WideButton, TimeField, DayPicker, EmptyState, Modal } from "widgets.slint";
 
 // A bare file import is how Slint registers a custom font: the family the
 // file declares becomes usable as a font-family anywhere, and the file is
@@ -36,7 +36,6 @@ export struct Device {
     title: string,
     artist: string,
     album: string,
-    service: string,
     reachable: bool,
     // "Leading 2 players", "Following Kitchen", "Reconnecting…" or empty.
     //
@@ -218,9 +217,9 @@ export struct BrowseItem {
     // Which section of the screen it belongs to, which is not its own
     // position: empty sections and the service picker never become items.
     section: int,
-    // A shelf's tiles or a picker's chips. Kinds 1 and 2, which run across the
-    // pane rather than down it and are therefore one item each however many
-    // they hold — a shelf is ten or twenty covers, not two thousand rows.
+    // A shelf's tiles or a picker's chips (kinds 1 and 2). Both run across the
+    // pane rather than down it and are therefore one virtualized item each,
+    // capped on the Rust side at `MAX_SHELF_ITEMS`.
     tiles: [BrowseRow],
 }
 
@@ -573,7 +572,13 @@ component SettingRow inherits Rectangle {
                 enabled: root.item.available;
                 font-size: Theme.small-size;
                 changed has-focus => { if (self.has-focus) { root.caret(); } }
-                edited(t) => { root.typed(t); }
+                edited(t) => {
+                    if (root.item.as-typed) {
+                        root.typed(t);
+                    } else {
+                        root.drafted(t);
+                    }
+                }
                 accepted(t) => { root.typed(t); }
                 key-pressed(event) => {
                     if (event.text == Key.Escape) {
@@ -1303,6 +1308,9 @@ component TrackRow inherits Rectangle {
                 // is what a right button means everywhere else. Anywhere on
                 // the row, so it does not need the dots to be hit.
                 if (event.button == PointerEventButton.right) {
+                    if (root.held) {
+                        root.drag-cancelled();
+                    }
                     root.open-menu(
                         root.absolute-position.y,
                         root.absolute-position.x + root.width);
@@ -1502,7 +1510,7 @@ component BrowseRowView inherits Rectangle {
     accessible-description: root.entry.subtitle;
     accessible-enabled: root.entry.actionable && !root.entry.heading;
     accessible-action-default => {
-        if (root.entry.actionable) {
+        if (root.entry.actionable && !root.entry.heading) {
             root.activate();
         }
     }
@@ -2952,7 +2960,7 @@ export component AppWindow inherits Window {
         && root.selected < root.devices.length;
     property <Device> current: root.has-selection
         ? root.devices[root.selected]
-        : { name: "", now-playing: "", service: "" };
+        : { name: "", now-playing: "" };
 
     // The ground everything else floats over.
     Rectangle {
@@ -3156,16 +3164,22 @@ export component AppWindow inherits Window {
                 // key is swallowed rather than passed to the screen underneath.
                 if (root.modal) {
                     if (event.text == Key.Escape) {
-                        if (root.queue-menu-open) {
-                            root.queue-menu-open = false;
-                        } else if (root.confirm-input != "") {
+                        // Checked in visual top-to-bottom order so Escape acts
+                        // on the frontmost modal, and a non-dismissable
+                        // `confirm-upgrade` swallows Escape instead of closing
+                        // anything underneath it.
+                        if (root.confirm-input != "") {
                             root.confirm-input = "";
                             root.answer-input(false);
+                        } else if (root.confirm-upgrade != "") {
+                            // Non-dismissable by design; swallow Escape.
                         } else if (root.update-notice != "") {
                             root.update-notice = "";
                             root.answer-update-notice(false);
                         } else if (root.dialog-open) {
                             root.dialog-press(-1);
+                        } else if (root.queue-menu-open) {
+                            root.queue-menu-open = false;
                         }
                         return EventResult.accept;
                     }
@@ -3575,7 +3589,7 @@ export component AppWindow inherits Window {
                                     x: parent.width - self.width;
                                     y: parent.height + 6px;
                                     width: 220px;
-                                    height: root.browse-selector.length * 40px + 2 * Theme.gap;
+                                    height: Math.min(root.browse-selector.length * 40px + 2 * Theme.gap, 420px);
                                     close-policy: PopupClosePolicy.close-on-click-outside;
 
                                     Rectangle {
@@ -3585,76 +3599,84 @@ export component AppWindow inherits Window {
                                         border-color: Theme.border-strong;
                                         clip: true;
 
-                                        VerticalLayout {
-                                            padding: Theme.gap;
-                                            // The count belongs on the list
-                                            // and the index on the row; see
-                                            // the note on the queue's list.
-                                            // Stated on each row instead, it
-                                            // said "one of six" six times and
-                                            // left the popup itself nameless.
-                                            accessible-role: list;
-                                            accessible-item-count: root.browse-selector.length;
+                                        Flickable {
+                                            width: 100%;
+                                            height: 100%;
+                                            content-width: self.width;
+                                            content-height: service-list.preferred-height;
 
-                                            for entry[i] in root.browse-selector: Rectangle {
-                                                // The twin of ServiceChip on the
-                                                // strip, so it says the same
-                                                // things. The action keeps the
-                                                // press's order for the reason
-                                                // spelled out below it.
-                                                accessible-role: list-item;
-                                                accessible-label: entry.title;
-                                                accessible-item-index: i;
-                                                accessible-item-selectable: true;
-                                                accessible-item-selected: entry.selected;
-                                                accessible-action-default => {
-                                                    root.browse-activate(entry.index);
-                                                    services.close();
-                                                }
-                                                height: 40px;
-                                                border-radius: Theme.radius-small;
-                                                background: entry.selected
-                                                    ? Theme.selected
-                                                    : (row.has-hover ? Theme.hover : transparent);
+                                            service-list := VerticalLayout {
+                                                width: parent.width;
+                                                padding: Theme.gap;
+                                                // The count belongs on the list
+                                                // and the index on the row; see
+                                                // the note on the queue's list.
+                                                // Stated on each row instead, it
+                                                // said "one of six" six times and
+                                                // left the popup itself nameless.
+                                                accessible-role: list;
+                                                accessible-item-count: root.browse-selector.length;
 
-                                                HorizontalLayout {
-                                                    padding-left: Theme.gap;
-                                                    padding-right: Theme.gap;
-                                                    spacing: Theme.gap;
+                                                for entry[i] in root.browse-selector: Rectangle {
+                                                    // The twin of ServiceChip on the
+                                                    // strip, so it says the same
+                                                    // things. The action keeps the
+                                                    // press's order for the reason
+                                                    // spelled out below it.
+                                                    accessible-role: list-item;
+                                                    accessible-label: entry.title;
+                                                    accessible-item-index: i;
+                                                    accessible-item-selectable: true;
+                                                    accessible-item-selected: entry.selected;
+                                                    accessible-action-default => {
+                                                        root.browse-activate(entry.index);
+                                                        services.close();
+                                                    }
+                                                    height: 40px;
+                                                    border-radius: Theme.radius-small;
+                                                    background: entry.selected
+                                                        ? Theme.selected
+                                                        : (row.has-hover ? Theme.hover : transparent);
 
-                                                    VerticalLayout {
-                                                        alignment: center;
+                                                    HorizontalLayout {
+                                                        padding-left: Theme.gap;
+                                                        padding-right: Theme.gap;
+                                                        spacing: Theme.gap;
 
-                                                        Icon {
-                                                            glyph: entry.cover;
-                                                            tint: entry.selected
-                                                                ? Theme.accent
+                                                        VerticalLayout {
+                                                            alignment: center;
+
+                                                            Icon {
+                                                                glyph: entry.cover;
+                                                                tint: entry.selected
+                                                                    ? Theme.accent
+                                                                    : Theme.dim;
+                                                                width: 16px;
+                                                                height: 16px;
+                                                            }
+                                                        }
+
+                                                        Text {
+                                                            text: entry.title;
+                                                            font-size: Theme.body-size;
+                                                            color: entry.selected
+                                                                ? Theme.text
                                                                 : Theme.dim;
-                                                            width: 16px;
-                                                            height: 16px;
+                                                            vertical-alignment: center;
+                                                            horizontal-stretch: 1;
                                                         }
                                                     }
 
-                                                    Text {
-                                                        text: entry.title;
-                                                        font-size: Theme.body-size;
-                                                        color: entry.selected
-                                                            ? Theme.text
-                                                            : Theme.dim;
-                                                        vertical-alignment: center;
-                                                        horizontal-stretch: 1;
-                                                    }
-                                                }
-
-                                                row := TouchArea {
-                                                    clicked => {
-                                                        // Asked for before the
-                                                        // popup goes: closing it
-                                                        // takes the row with it,
-                                                        // and the index being
-                                                        // read from it.
-                                                        root.browse-activate(entry.index);
-                                                        services.close();
+                                                    row := TouchArea {
+                                                        clicked => {
+                                                            // Asked for before the
+                                                            // popup goes: closing it
+                                                            // takes the row with it,
+                                                            // and the index being
+                                                            // read from it.
+                                                            root.browse-activate(entry.index);
+                                                            services.close();
+                                                        }
                                                     }
                                                 }
                                             }
@@ -4140,7 +4162,8 @@ export component AppWindow inherits Window {
                             }
 
                             changed content-y => {
-                                if (self.content-height + self.content-y - self.height < 900px) {
+                                if (!self.settling && !self.settling-end
+                                    && self.content-height + self.content-y - self.height < 900px) {
                                     root.browse-more();
                                 }
                             }
@@ -4532,9 +4555,11 @@ export component AppWindow inherits Window {
                                 // width here, not the contents.
                                 min-width: 0px;
                                 accepted(url) => {
-                                    root.station-add(new-name.text, url);
-                                    new-name.text = "";
-                                    self.text = "";
+                                    if (url != "") {
+                                        root.station-add(new-name.text, url);
+                                        new-name.text = "";
+                                        self.text = "";
+                                    }
                                 }
                                 changed has-focus => {
                                     root.station-typing =
@@ -5657,6 +5682,18 @@ export component AppWindow inherits Window {
                     // is waiting on a name.
                     property <int> asking: -1;
                     property <int> naming: -1;
+                    // Reset queue-local confirmations, edit mode, naming state,
+                    // and any active drag when the selected player changes so a
+                    // confirmation opened for one room cannot fire on another.
+                    property <string> owner-id: root.current.id;
+                    changed owner-id => {
+                        self.editing = false;
+                        self.asking = -1;
+                        self.naming = -1;
+                        self.from-row = -1;
+                        self.to-row = -1;
+                        root.queue-naming = false;
+                    }
                     // The button being asked about, kept whole rather than
                     // looked up again by position. The buttons are drawn from
                     // two models — three across, the rest below — and the
@@ -6748,7 +6785,9 @@ export component AppWindow inherits Window {
                 easing: ease-out;
             }
             width: 320px;
-            height: header.preferred-height + rows.preferred-height + 2 * Theme.gap;
+            height: Math.min(
+                header.preferred-height + rows.preferred-height + 2 * Theme.gap + Theme.tight,
+                Math.max(120px, parent.height - 2 * Theme.room - 96px));
             border-radius: Theme.radius-panel;
             background: Theme.popover;
             border-width: 1px;
@@ -6805,64 +6844,74 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                rows := VerticalLayout {
-                    // The count belongs on the list and the index on the row;
-                    // see the note on the queue's list. Without it each row
-                    // announced its position out of nothing — "four" with no
-                    // "of fourteen" to put it in — which is the one number
-                    // that makes a position worth reading.
-                    accessible-role: list;
-                    accessible-item-count: root.queue-menu-rows.length;
+                Flickable {
+                    vertical-stretch: 1;
+                    content-width: self.width;
+                    content-height: rows.preferred-height;
 
-                    for entry[i] in root.queue-menu-rows: Rectangle {
-                        // The rows of the context menu, which are the whole of
-                        // what it offers. Unnamed they were fourteen anonymous
-                        // hit targets over a track nobody could identify.
-                        accessible-role: list-item;
-                        accessible-label: entry.label;
-                        accessible-item-index: i;
-                        accessible-action-default => {
-                            root.queue-menu-open = false;
-                            root.queue-menu-activate(entry.index);
-                        }
-                        height: 44px;
-                        border-radius: Theme.radius-small;
-                        background: choose.has-hover ? Theme.hover : transparent;
+                    rows := VerticalLayout {
+                        width: parent.width;
+                        // The count belongs on the list and the index on the row;
+                        // see the note on the queue's list. Without it each row
+                        // announced its position out of nothing — "four" with no
+                        // "of fourteen" to put it in — which is the one number
+                        // that makes a position worth reading.
+                        accessible-role: list;
+                        accessible-item-count: root.queue-menu-rows.length;
 
-                        choose := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                root.queue-menu-open = false;
-                                root.queue-menu-activate(entry.index);
+                        for entry[i] in root.queue-menu-rows: Rectangle {
+                            // The rows of the context menu, which are the whole of
+                            // what it offers. Unnamed they were fourteen anonymous
+                            // hit targets over a track nobody could identify.
+                            accessible-role: list-item;
+                            accessible-label: entry.label;
+                            accessible-item-index: i;
+                            accessible-action-default => {
+                                if (root.queue-menu-open) {
+                                    root.queue-menu-open = false;
+                                    root.queue-menu-activate(entry.index);
+                                }
                             }
-                        }
+                            height: 44px;
+                            border-radius: Theme.radius-small;
+                            background: choose.has-hover ? Theme.hover : transparent;
 
-                        HorizontalLayout {
-                            padding-left: Theme.tight;
-                            padding-right: Theme.tight;
-                            spacing: Theme.pad;
-
-                            VerticalLayout {
-                                alignment: center;
-                                Icon {
-                                    glyph: entry.glyph;
-                                    tint: Theme.dim;
-                                    width: 18px;
-                                    height: 18px;
+                            choose := TouchArea {
+                                enabled: root.queue-menu-open;
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.queue-menu-open = false;
+                                    root.queue-menu-activate(entry.index);
                                 }
                             }
 
-                            VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 1;
-                                min-width: 0px;
+                            HorizontalLayout {
+                                padding-left: Theme.tight;
+                                padding-right: Theme.tight;
+                                spacing: Theme.pad;
 
-                                Text {
-                                    accessible-role: none;
-                                    text: entry.label;
-                                    font-size: Theme.body-size;
-                                    color: Theme.text;
-                                    overflow: elide;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Icon {
+                                        glyph: entry.glyph;
+                                        tint: Theme.dim;
+                                        width: 18px;
+                                        height: 18px;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+
+                                    Text {
+                                        accessible-role: none;
+                                        text: entry.label;
+                                        font-size: Theme.body-size;
+                                        color: Theme.text;
+                                        overflow: elide;
+                                    }
                                 }
                             }
                         }
