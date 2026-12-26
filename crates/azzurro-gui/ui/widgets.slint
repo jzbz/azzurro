@@ -56,7 +56,10 @@ export component IconButton inherits Rectangle {
     in property <bool> framed: false;
     in property <length> size: 34px;
     in property <length> glyph-size: 17px;
+    // Optical nudge for asymmetric glyphs like the play triangle.
+    in property <length> glyph-offset-x: 0px;
     in property <brush> tint: Theme.dim;
+    out property <bool> hovered: touch.has-hover;
     // What the button is called, for anything that cannot see the glyph.
     //
     // A property rather than something derived, because a glyph is not a name:
@@ -105,7 +108,9 @@ export component IconButton inherits Rectangle {
     background: !root.enabled
         ? (root.primary ? Theme.raised : transparent)
         : (root.primary
-            ? (touch.pressed ? Theme.accent-hover : Theme.play-grad)
+            ? (touch.pressed
+                ? Theme.play-grad-pressed
+                : (touch.has-hover ? Theme.play-grad-hover : Theme.play-grad))
             : (root.active
                 ? Theme.accent-soft
                 : (touch.pressed
@@ -115,17 +120,18 @@ export component IconButton inherits Rectangle {
                         : (root.framed ? Theme.glass-surface : transparent)))));
     border-width: root.framed && root.enabled && !root.primary ? 1px : 0px;
     border-color: touch.has-hover ? Theme.border-strong : Theme.border;
-    drop-shadow-blur: root.primary && root.enabled ? 16px : 0px;
+    drop-shadow-blur: root.primary && root.enabled ? (touch.has-hover ? 20px : 16px) : 0px;
     drop-shadow-color: Theme.play-glow;
 
     // Short enough not to lag the pointer, long enough not to flicker on a
     // list where the pointer crosses several rows at once.
-    animate background { duration: Theme.quick; easing: ease-out; }
+    animate background, border-color, drop-shadow-blur { duration: Theme.quick; easing: ease-out; }
 
     opacity: root.enabled ? 1.0 : (root.primary ? 0.72 : 0.35);
     animate opacity { duration: Theme.quick; }
 
     Icon {
+        x: (parent.width - self.width) / 2 + root.glyph-offset-x;
         glyph: root.glyph;
         width: root.glyph-size;
         height: root.glyph-size;
@@ -136,6 +142,7 @@ export component IconButton inherits Rectangle {
 
     touch := TouchArea {
         enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
     }
 }
@@ -186,11 +193,14 @@ export component PillButton inherits Rectangle {
     }
 
     height: 30px;
-    width: content.preferred-width + 26px;
+    // `content` already carries its own horizontal padding (13px each side).
+    width: content.preferred-width;
     border-radius: Theme.radius-small;
 
     background: root.primary
-        ? (touch.pressed ? Theme.accent-hover : Theme.play-grad)
+        ? (touch.pressed
+            ? Theme.play-grad-pressed
+            : (touch.has-hover ? Theme.play-grad-hover : Theme.play-grad))
         : (touch.pressed ? Theme.pressed : (touch.has-hover ? Theme.hover : Theme.glass-surface));
     // The ring says where the keyboard is. On a plain button the accent reads
     // against the card it sits on; on a primary one that would be the accent
@@ -199,10 +209,10 @@ export component PillButton inherits Rectangle {
     border-width: keys.has-focus ? 2px : (root.primary ? 0px : 1px);
     border-color: keys.has-focus
         ? (root.primary ? Theme.accent-ink : Theme.accent)
-        : Theme.border-strong;
-    drop-shadow-blur: root.primary && root.enabled ? 12px : 0px;
+        : (touch.has-hover ? Theme.border-strong : Theme.border);
+    drop-shadow-blur: root.primary && root.enabled ? (touch.has-hover ? 15px : 12px) : 0px;
     drop-shadow-color: Theme.play-glow;
-    animate background { duration: Theme.quick; easing: ease-out; }
+    animate background, border-color, drop-shadow-blur { duration: Theme.quick; easing: ease-out; }
     opacity: root.enabled ? 1.0 : 0.35;
 
     // What makes a button answerable without a mouse.
@@ -274,6 +284,7 @@ export component PillButton inherits Rectangle {
 
     touch := TouchArea {
         enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
     }
 }
@@ -554,18 +565,20 @@ export component Scrubber inherits Rectangle {
     property <bool> dragging: false;
     property <float> preview: 0;
     property <float> shown: root.dragging ? root.preview : Math.clamp(root.value, 0, 1);
+    property <length> rail-h: root.enabled && (touch.has-hover || root.dragging) ? 5px : 4px;
 
     track := Rectangle {
-        y: (parent.height - 4px) / 2;
-        height: 4px;
-        border-radius: 2px;
+        y: (parent.height - self.height) / 2;
+        height: root.rail-h;
+        border-radius: self.height / 2;
         background: Theme.track;
+        animate height { duration: Theme.quick; easing: ease-out; }
 
         Rectangle {
             x: 0;
             width: parent.width * root.shown;
             height: parent.height;
-            border-radius: 2px;
+            border-radius: parent.border-radius;
             background: root.enabled ? Theme.accent : Theme.faint;
 
             // Never while dragging: the bar is following the pointer then, and
@@ -614,6 +627,7 @@ export component Scrubber inherits Rectangle {
 
     touch := TouchArea {
         enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         moved => {
             if (self.pressed) {
                 // A press that has traveled is a drag whatever the mode, so
@@ -686,17 +700,59 @@ export component Level inherits HorizontalLayout {
 
     spacing: Theme.tight;
 
+    // A fixed-output player (external preamp / DAC) has no controllable level;
+    // render a calm intentional badge instead of four faded dead controls.
+    if root.fixed: Rectangle {
+        horizontal-stretch: 1;
+        height: 26px;
+        border-radius: self.height / 2;
+        background: Theme.glass-surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        opacity: root.enabled ? 1.0 : 0.45;
+        accessible-role: text;
+        accessible-label: "Fixed output";
+
+        HorizontalLayout {
+            alignment: center;
+            spacing: 6px;
+            padding-left: 10px;
+            padding-right: 10px;
+
+            VerticalLayout {
+                alignment: center;
+
+                Icon {
+                    glyph: Icons.volume;
+                    tint: Theme.faint;
+                    width: 13px;
+                    height: 13px;
+                }
+            }
+
+            Text {
+                accessible-role: none;
+                text: "FIXED OUTPUT";
+                font-size: Theme.micro-size;
+                font-weight: 600;
+                letter-spacing: 0.7px;
+                color: Theme.dim;
+                vertical-alignment: center;
+            }
+        }
+    }
+
     // Every child here is a different height, and a row does not center what
     // it does not have to. Each one carries its own centering layout.
-    VerticalLayout {
+    if !root.fixed: VerticalLayout {
         alignment: center;
 
         IconButton {
             glyph: root.muted ? Icons.muted : Icons.volume;
-            label: root.fixed ? "Fixed volume" : (root.muted ? "Unmute" : "Mute");
+            label: root.muted ? "Unmute" : "Mute";
             size: 26px;
             glyph-size: 15px;
-            tint: (root.muted || root.fixed) ? Theme.faint : Theme.dim;
+            tint: root.muted ? Theme.faint : Theme.dim;
             enabled: root.interactive;
             clicked => { root.toggle-mute(); }
         }
@@ -704,7 +760,7 @@ export component Level inherits HorizontalLayout {
 
     // A step either side of the bar. Dragging is quick but imprecise, and the
     // one adjustment anyone makes twice in a row is "slightly quieter".
-    VerticalLayout {
+    if !root.fixed: VerticalLayout {
         alignment: center;
 
         IconButton {
@@ -717,7 +773,7 @@ export component Level inherits HorizontalLayout {
         }
     }
 
-    VerticalLayout {
+    if !root.fixed: VerticalLayout {
         alignment: center;
         horizontal-stretch: 1;
 
@@ -726,14 +782,14 @@ export component Level inherits HorizontalLayout {
             // bar is for a deliberate drag, not for a passing click.
             jump-to-click: false;
             always-handle: true;
-            label: root.fixed ? "Fixed volume" : "Volume";
+            label: "Volume";
             enabled: root.interactive && !root.muted;
-            value: root.fixed ? 1.0 : (root.value / 100);
+            value: root.value / 100;
             seek(fraction) => { root.changed(Math.round(fraction * 100)); }
         }
     }
 
-    VerticalLayout {
+    if !root.fixed: VerticalLayout {
         alignment: center;
 
         IconButton {
@@ -746,16 +802,17 @@ export component Level inherits HorizontalLayout {
         }
     }
 
-    // Fixed width holding "100" (or a dB / FIX readout) so the slider never
-    // shifts sideways while dragging.
-    Text {
-        width: (root.fixed || root.readout != "") ? 42px : 24px;
-        text: root.fixed ? "FIXED" : (root.muted ? "\u{2014}" : (root.readout != "" ? root.readout : root.value));
-        font-size: (root.fixed || root.readout != "") ? Theme.micro-size : Theme.small-size;
+    // Fixed width holding "100" (or a dB readout) so the slider never shifts
+    // sideways while dragging.
+    if !root.fixed: Text {
+        width: root.readout != "" ? 56px : 24px;
+        text: root.muted ? "\u{2014}" : (root.readout != "" ? root.readout : root.value);
+        font-size: root.readout != "" ? Theme.micro-size : Theme.small-size;
         font-weight: 600;
-        color: (root.muted || root.fixed) ? Theme.faint : Theme.dim;
+        color: root.muted ? Theme.faint : Theme.dim;
         vertical-alignment: center;
         horizontal-alignment: right;
+        overflow: elide;
     }
 
 }
@@ -847,13 +904,16 @@ export component Badge inherits Rectangle {
     in property <string> label;
     in property <brush> tint: Theme.dim;
     in property <image> glyph;
+    in property <length> cap: 180px;
 
     height: 20px;
-    width: row.preferred-width + 14px;
+    // `row` already carries its own horizontal padding (7px each side).
+    width: Math.min(row.preferred-width, root.cap);
     border-radius: self.height / 2;
     background: Theme.glass-surface;
     border-width: 1px;
     border-color: Theme.border;
+    clip: true;
 
     row := HorizontalLayout {
         alignment: center;
@@ -861,11 +921,15 @@ export component Badge inherits Rectangle {
         padding-left: 7px;
         padding-right: 7px;
 
-        if root.glyph.width > 0: Icon {
-            glyph: root.glyph;
-            width: 11px;
-            height: 11px;
-            tint: root.tint;
+        if root.glyph.width > 0: VerticalLayout {
+            alignment: center;
+
+            Icon {
+                glyph: root.glyph;
+                width: 11px;
+                height: 11px;
+                tint: root.tint;
+            }
         }
 
         Text {
@@ -873,6 +937,8 @@ export component Badge inherits Rectangle {
             font-size: Theme.micro-size;
             color: root.tint;
             vertical-alignment: center;
+            min-width: 0px;
+            overflow: elide;
         }
     }
 }
@@ -893,11 +959,11 @@ export component WideButton inherits Rectangle {
     height: 38px;
     border-radius: Theme.radius-small;
     border-width: 1px;
-    border-color: Theme.border-strong;
+    border-color: touch.has-hover ? Theme.border-strong : Theme.border;
     background: touch.pressed
         ? Theme.pressed
         : (touch.has-hover ? Theme.hover : Theme.glass-surface);
-    animate background { duration: Theme.quick; easing: ease-out; }
+    animate background, border-color { duration: Theme.quick; easing: ease-out; }
 
     HorizontalLayout {
         alignment: center;

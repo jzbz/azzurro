@@ -59,7 +59,7 @@ pub enum Error {
     #[error("{0}")]
     Refused(String),
 
-    #[error("{device} asked for {url}, which is not on that player")]
+    #[error("{device} asked for {}, which is not on that player", crate::client::sanitize_url(.url))]
     OffPlayer {
         device: crate::DeviceId,
         url: String,

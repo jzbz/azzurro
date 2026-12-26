@@ -88,12 +88,11 @@ pub fn parse(xml: &str) -> Result<AddToPlaylist> {
 
     let mut out = AddToPlaylist::default();
     let mut seen_root = false;
+    let mut depth: usize = 0;
+    let mut in_playlists = false;
     // Which element's text is being collected, if any.
     let mut collecting: Option<String> = None;
-    // Built up across the events one parameter arrives as, and decoded when it
-    // closes. Entities come as their own event, so a value was otherwise read
-    // as two parameters with the entity missing between them.
-    let mut parameter = String::new();
+    let mut text_buf = String::new();
 
     loop {
         match reader.read_event() {
@@ -105,6 +104,9 @@ pub fn parse(xml: &str) -> Result<AddToPlaylist> {
                 // elements included. `urlPath` is the request path a later
                 // call is built from, so that text ended up in a URL.
                 let closed = matches!(ev, Event::Empty(_));
+                if !closed {
+                    depth += 1;
+                }
                 let e = match &ev {
                     Event::Start(e) | Event::Empty(e) => e,
                     _ => unreachable!("matched above"),
@@ -118,13 +120,18 @@ pub fn parse(xml: &str) -> Result<AddToPlaylist> {
                         seen_root = true;
                         out.service = a.remove("service");
                     }
-                    "playlists" => out.groups.push(Group {
-                        service: a.remove("service"),
-                        service_name: a.remove("serviceName"),
-                        icon: a.remove("serviceIcon"),
-                        can_create: flag(a.remove("create")),
-                        playlists: Vec::new(),
-                    }),
+                    "playlists" => {
+                        out.groups.push(Group {
+                            service: a.remove("service"),
+                            service_name: a.remove("serviceName"),
+                            icon: a.remove("serviceIcon"),
+                            can_create: flag(a.remove("create")),
+                            playlists: Vec::new(),
+                        });
+                        if !closed {
+                            in_playlists = true;
+                        }
+                    }
                     // A playlist inside the group that is open.
                     //
                     // `<name image="…">Azzurro test</name>`: the element is
@@ -133,19 +140,27 @@ pub fn parse(xml: &str) -> Result<AddToPlaylist> {
                     // a playlist on it — the shape is not guessable from the
                     // empty document a player with no playlists returns, which
                     // is exactly what this was first written against.
-                    "name" | "playlist" if !out.groups.is_empty() => {
+                    "name" | "playlist" if in_playlists => {
                         if let Some(group) = out.groups.last_mut() {
                             group.playlists.push(Playlist {
-                                // An attribute where one is given, otherwise
-                                // whatever the text turns out to be.
-                                name: a.remove("name").unwrap_or_default(),
+                                // An attribute where one is given; if text
+                                // content is also present, the text replaces
+                                // it on close rather than concatenating.
+                                name: a
+                                    .remove("name")
+                                    .map(|s| s.trim().to_owned())
+                                    .unwrap_or_default(),
                                 id: a.remove("id"),
                                 image: a.remove("image"),
                             });
                         }
+                        text_buf.clear();
                         collecting = Some("playlistName".to_owned());
                     }
-                    "urlPath" | "requestParameter" => collecting = Some(name.to_owned()),
+                    "urlPath" | "requestParameter" => {
+                        text_buf.clear();
+                        collecting = Some(name.to_owned());
+                    }
                     _ => {}
                 }
 
@@ -154,23 +169,8 @@ pub fn parse(xml: &str) -> Result<AddToPlaylist> {
                 }
             }
             Ok(Event::Text(e)) => {
-                let Some(what) = collecting.as_deref() else {
-                    continue;
-                };
-                let text: &str = &e;
-                match what {
-                    // Appended, not assigned: a name with an entity in it
-                    // arrives as several events and has to be joined up.
-                    "playlistName" => {
-                        if let Some(playlist) =
-                            out.groups.last_mut().and_then(|g| g.playlists.last_mut())
-                        {
-                            playlist.name.push_str(text);
-                        }
-                    }
-                    "urlPath" => out.url_path.push_str(text),
-                    "requestParameter" => parameter.push_str(text),
-                    _ => {}
+                if collecting.is_some() {
+                    text_buf.push_str(&e);
                 }
             }
             // quick-xml delivers `&amp;` as an event of its own rather than
@@ -180,50 +180,38 @@ pub fn parse(xml: &str) -> Result<AddToPlaylist> {
             // is what got posted back, since BluOS files by name and not by
             // id. `screen.rs` has handled this from the start; this did not.
             Ok(Event::GeneralRef(e)) => {
-                let Some(what) = collecting.as_deref() else {
-                    continue;
-                };
-                let resolved = entity(&e);
-                match what {
-                    "playlistName" => {
-                        if let Some(playlist) =
-                            out.groups.last_mut().and_then(|g| g.playlists.last_mut())
-                        {
-                            playlist.name.push_str(&resolved);
-                        }
-                    }
-                    "urlPath" => out.url_path.push_str(&resolved),
-                    // Handled here as well as in `Text`: a parameter carrying
-                    // an entity arrives as three events, and dropping the
-                    // middle one left the two halves to be read as separate
-                    // parameters.
-                    "requestParameter" => parameter.push_str(&resolved),
-                    _ => {}
+                if collecting.is_some() {
+                    text_buf.push_str(&entity(&e));
                 }
             }
-            Ok(Event::End(_)) => {
+            Ok(Event::End(e)) => {
+                depth = depth.saturating_sub(1);
+                let qname = e.name();
+                if local_name(qname.as_ref()) == "playlists" {
+                    in_playlists = false;
+                }
                 // Now that the whole value is in hand.
                 match collecting.as_deref() {
                     Some("playlistName") => {
-                        if let Some(playlist) =
-                            out.groups.last_mut().and_then(|g| g.playlists.last_mut())
+                        let trimmed = text_buf.trim();
+                        if !trimmed.is_empty()
+                            && let Some(playlist) =
+                                out.groups.last_mut().and_then(|g| g.playlists.last_mut())
                         {
-                            let trimmed = playlist.name.trim().to_owned();
-                            playlist.name = trimmed;
+                            playlist.name = trimmed.to_owned();
                         }
                     }
                     Some("urlPath") => {
-                        let trimmed = out.url_path.trim().to_owned();
-                        out.url_path = trimmed;
+                        out.url_path = text_buf.trim().to_owned();
                     }
                     Some("requestParameter") => {
-                        if let Some(pair) = decode_parameter(parameter.trim()) {
+                        if let Some(pair) = decode_parameter(text_buf.trim()) {
                             out.parameters.push(pair);
                         }
                     }
                     _ => {}
                 }
-                parameter.clear();
+                text_buf.clear();
                 collecting = None;
             }
             Ok(_) => {}
@@ -238,6 +226,11 @@ pub fn parse(xml: &str) -> Result<AddToPlaylist> {
     if !seen_root {
         return Err(Error::Screen(
             "not an addToPlaylistOptions document".to_owned(),
+        ));
+    }
+    if depth != 0 {
+        return Err(Error::Screen(
+            "truncated XML: unclosed element at EOF".to_owned(),
         ));
     }
     Ok(out)
@@ -449,5 +442,21 @@ mod tests {
         assert_eq!(options.groups.len(), 1);
         assert_eq!(options.groups[0].playlists[0].name, "Evening Mix");
         assert!(options.groups[0].can_create);
+    }
+
+    #[test]
+    fn rejects_truncated_xml_and_avoids_doubling_url_or_name() {
+        assert!(parse("<addToPlaylistOptions><urlPath>/Add").is_err());
+
+        let xml = r#"<addToPlaylistOptions service="LocalMusic">
+  <urlPath>/First</urlPath>
+  <urlPath>/Second</urlPath>
+  <playlists service="LocalMusic" create="0">
+    <playlist id="7" name="Mix">Mix</playlist>
+  </playlists>
+</addToPlaylistOptions>"#;
+        let opts = parse(xml).expect("parses");
+        assert_eq!(opts.url_path, "/Second");
+        assert_eq!(opts.groups[0].playlists[0].name, "Mix");
     }
 }

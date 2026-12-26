@@ -503,7 +503,18 @@ fn target(action: Option<&bluos::Action>) -> String {
         Reorder => "reorder".to_owned(),
         Confirmation => format!("play {where_to} (after asking)"),
         Form => format!("(form {where_to})"),
-        AppLink => format!("(app-link {where_to})"),
+        AppLink => {
+            let app = clean(
+                action
+                    .desktop_app
+                    .as_deref()
+                    .or(action.desktop_install.as_deref())
+                    .or(action.uri.as_deref())
+                    .or(action.href.as_deref())
+                    .unwrap_or(""),
+            );
+            format!("(app-link {app})")
+        }
         Unknown => format!("(unknown action {where_to})"),
     }
 }

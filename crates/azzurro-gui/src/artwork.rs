@@ -1026,10 +1026,20 @@ impl Artwork {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Clear all decoded artwork, tints, undecodable markers, and cached files
-    /// on disk ("Reload Artwork"), bumping [`Self::arrivals`] so every UI memo
-    /// refreshes.
-    pub fn clear_all(&self) {
+    /// Clear all decoded artwork, tints, undecodable markers, and wait for
+    /// on-disk cache deletion to complete before returning so subsequent
+    /// artwork walks refetch fresh copies from the players/CDNs.
+    pub async fn clear_all_async(&self) {
+        self.clear_memory_and_bump();
+        if let Some(dir) = self.disk.clone() {
+            let _ = tokio::task::spawn_blocking(move || remove_cached_files(&dir)).await;
+        }
+        self.decoded
+            .arrivals
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    fn clear_memory_and_bump(&self) {
         {
             let mut mem = self.decoded.memory.lock().unwrap();
             mem.entries.clear();
@@ -1040,20 +1050,21 @@ impl Artwork {
         self.decoded
             .arrivals
             .fetch_add(1, std::sync::atomic::Ordering::Release);
-        if let Some(dir) = self.disk.clone() {
-            tokio::task::spawn_blocking(move || {
-                if let Ok(entries) = std::fs::read_dir(&dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_file() {
-                            let _ = std::fs::remove_file(path);
-                        }
-                    }
-                }
-            });
+    }
+}
+
+fn remove_cached_files(dir: &std::path::Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
+}
 
+impl Artwork {
     /// Note that this player's own address serves art that is allowed.
     ///
     /// Called as players are adopted, and bounded here rather than by the

@@ -105,6 +105,9 @@ impl Settings {
 
     /// Whether a setting's precondition is met, and it should be shown.
     pub fn is_available(&self, setting: &Setting) -> bool {
+        if setting.disabled {
+            return false;
+        }
         match &setting.depends_on {
             Some((name, wanted)) => self.value_of(name) == Some(wanted.as_str()),
             None => true,
@@ -150,6 +153,9 @@ impl<'a> AvailabilityIndex<'a> {
 
     /// Same semantics as [`Settings::is_available`], in O(1) average time.
     pub fn is_available(&self, setting: &Setting) -> bool {
+        if setting.disabled {
+            return false;
+        }
         match &setting.depends_on {
             Some((name, wanted)) => self.value_of(name) == Some(wanted.as_str()),
             None => true,
@@ -509,7 +515,10 @@ fn open(
             display_name: a.remove("displayName"),
             description: a.remove("description"),
             icon: a.remove("icon"),
-            url: a.remove("url").map(Arc::from),
+            url: a
+                .remove("url")
+                .filter(|u| !u.trim().is_empty())
+                .map(Arc::from),
             defaults: flag(a.remove("defaults")),
             entries: Vec::new(),
         }),
@@ -522,7 +531,10 @@ fn open(
                 description: a.remove("description"),
                 explanation: a.remove("explanation"),
                 icon: a.remove("icon"),
-                url: a.remove("url").map(Arc::from),
+                url: a
+                    .remove("url")
+                    .filter(|u| !u.trim().is_empty())
+                    .map(Arc::from),
                 help_url: a.remove("helpUrl"),
                 value: a.remove("value"),
                 count: a.remove("count").and_then(|v| v.parse().ok()),
@@ -543,18 +555,34 @@ fn open(
         "value" => {
             if let Some(setting) = setting.as_mut() {
                 if let Some(min) = a.remove("min") {
-                    setting.range = Some(Bounds {
-                        min: finite_f32(&min).unwrap_or(0.0),
-                        max: a
-                            .remove("max")
-                            .as_deref()
-                            .and_then(finite_f32)
-                            .unwrap_or(0.0),
-                        step: a.remove("step").as_deref().and_then(finite_f32),
-                        min_range: a.remove("minRange").as_deref().and_then(finite_f32),
-                        max_range: a.remove("maxRange").as_deref().and_then(finite_f32),
-                        units: a.remove("units"),
-                    });
+                    let min_v = finite_f32(&min).unwrap_or(0.0);
+                    let max_v = a
+                        .remove("max")
+                        .as_deref()
+                        .and_then(finite_f32)
+                        .unwrap_or(0.0);
+                    if min_v <= max_v {
+                        setting.range = Some(Bounds {
+                            min: min_v,
+                            max: max_v,
+                            step: a
+                                .remove("step")
+                                .as_deref()
+                                .and_then(finite_f32)
+                                .filter(|&s| s > 0.0),
+                            min_range: a
+                                .remove("minRange")
+                                .as_deref()
+                                .and_then(finite_f32)
+                                .filter(|&r| r >= 0.0),
+                            max_range: a
+                                .remove("maxRange")
+                                .as_deref()
+                                .and_then(finite_f32)
+                                .filter(|&r| r >= 0.0),
+                            units: a.remove("units"),
+                        });
+                    }
                 } else if let Some(name) = a.remove("name") {
                     setting.options.push(Choice {
                         name,
@@ -1077,5 +1105,27 @@ mod tests {
         assert_eq!(all[4].kind, Kind::DefaultPlayer);
         let avail = parsed.availability();
         assert!(all[5].is_hidden(&avail));
+    }
+
+    #[test]
+    fn empty_setting_url_inherits_group_and_invalid_bounds_and_disabled_are_handled() {
+        let parsed = parse(
+            r#"<settings>
+                <menuGroup url="/audio">
+                    <setting id="eq" name="eq" class="boolean" url="" value="1"/>
+                    <setting id="bad" name="bad" class="range" value="5">
+                        <value min="10" max="5" step="0" minRange="-2"/>
+                    </setting>
+                    <setting id="dis" name="dis" class="boolean" value="0" disable="true"/>
+                </menuGroup>
+            </settings>"#,
+            "http://x",
+        )
+        .unwrap();
+        let all = parsed.settings();
+        assert_eq!(all[0].url.as_deref(), Some("/audio"));
+        assert!(all[1].range.is_none());
+        let avail = parsed.availability();
+        assert!(!all[2].is_effectively_available(&avail));
     }
 }

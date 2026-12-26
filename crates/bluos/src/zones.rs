@@ -67,18 +67,6 @@ impl FixedGroupKind {
         channel_mode: Option<&str>,
         distance: Option<f32>,
     ) -> Self {
-        if let Some(name) = channel_name {
-            let lower = name.to_ascii_lowercase();
-            if lower.contains("default") {
-                return Self::MultiPlayer;
-            }
-            if lower.contains("left") || lower.contains("right") {
-                return Self::Stereo;
-            }
-            if (lower.contains("front") || lower.contains("side")) && distance.is_some() {
-                return Self::Surround;
-            }
-        }
         if let Some(mode) = channel_mode {
             match mode.trim().to_ascii_lowercase().as_str() {
                 "default" => return Self::MultiPlayer,
@@ -86,6 +74,23 @@ impl FixedGroupKind {
                 "front" | "side" | "side_left" | "side_right" => return Self::Surround,
                 _ => {}
             }
+        }
+        if let Some(name) = channel_name {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("default") {
+                return Self::MultiPlayer;
+            }
+            // Check surround markers before generic "left"/"right" so names
+            // like "Side Left" or "Rear Right" are not misclassified as Stereo.
+            if lower.contains("front") || lower.contains("side") || lower.contains("rear") {
+                return Self::Surround;
+            }
+            if lower.contains("left") || lower.contains("right") {
+                return Self::Stereo;
+            }
+        }
+        if distance.is_some() {
+            return Self::Surround;
         }
         Self::Surround
     }
@@ -230,6 +235,12 @@ impl FixedGroupSpec {
                         "a multi-player group needs at least one additional player".to_owned(),
                     ));
                 }
+                let mut seen = std::collections::HashSet::with_capacity(slaves.len());
+                if slaves.iter().any(|s| !seen.insert(*s)) {
+                    return Err(Error::Refused(
+                        "a fixed group cannot include the same player twice".to_owned(),
+                    ));
+                }
                 let hosts = slaves
                     .iter()
                     .map(|s| s.host.to_string())
@@ -261,9 +272,35 @@ impl FixedGroupSpec {
                 if name.is_empty() {
                     return Err(Error::Refused("a fixed group needs a name".to_owned()));
                 }
-                if slaves.is_empty() {
+                if *master_channel != ChannelMode::Front {
                     return Err(Error::Refused(
-                        "a home theater group needs at least one rear speaker".to_owned(),
+                        "a home theater master must use the front channel".to_owned(),
+                    ));
+                }
+                if !matches!(slaves.len(), 1 | 2) {
+                    return Err(Error::Refused(
+                        "a home theater group needs one or two rear speakers".to_owned(),
+                    ));
+                }
+                let valid_rears = match slaves.as_slice() {
+                    [only] => only.channel == ChannelMode::Side,
+                    [a, b] => matches!(
+                        (a.channel, b.channel),
+                        (ChannelMode::SideLeft, ChannelMode::SideRight)
+                            | (ChannelMode::SideRight, ChannelMode::SideLeft)
+                    ),
+                    _ => false,
+                };
+                if !valid_rears {
+                    return Err(Error::Refused(
+                        "rear speakers must be side (1 speaker) or side_left + side_right (2 speakers)"
+                            .to_owned(),
+                    ));
+                }
+                let mut seen = std::collections::HashSet::with_capacity(slaves.len());
+                if slaves.iter().any(|s| !seen.insert(s.id)) {
+                    return Err(Error::Refused(
+                        "a home theater group cannot include the same speaker twice".to_owned(),
                     ));
                 }
                 if !master_distance.is_finite() || *master_distance < 0.0 {
@@ -278,6 +315,10 @@ impl FixedGroupSpec {
                         ));
                     }
                 }
+                let fmt_dist = |d: f32| {
+                    let clean = if d == 0.0 { 0.0 } else { d };
+                    format!("{clean:.1}")
+                };
                 let hosts = slaves
                     .iter()
                     .map(|s| s.id.host.to_string())
@@ -295,7 +336,7 @@ impl FixedGroupSpec {
                     .join(",");
                 let distances = slaves
                     .iter()
-                    .map(|s| format!("{:.1}", s.distance))
+                    .map(|s| fmt_dist(s.distance))
                     .collect::<Vec<_>>()
                     .join(",");
                 Ok(vec![
@@ -304,10 +345,18 @@ impl FixedGroupSpec {
                     ("ports", ports),
                     ("slaveChannelMode", modes),
                     ("slaves", hosts),
-                    ("distance", format!("{:.1}", master_distance)),
+                    ("distance", fmt_dist(*master_distance)),
                     ("slaveDistance", distances),
                 ])
             }
+        }
+    }
+    /// All slave IDs referenced by this spec.
+    pub(crate) fn slave_ids(&self) -> Vec<DeviceId> {
+        match self {
+            Self::StereoPair { slave, .. } => vec![*slave],
+            Self::MultiPlayer { slaves, .. } => slaves.clone(),
+            Self::Surround { slaves, .. } => slaves.iter().map(|m| m.id).collect(),
         }
     }
 }
@@ -323,8 +372,13 @@ pub struct SlaveVolume {
 
 /// Parse `<slaveVolume min="-10.0" max="10.0" step="0.5">0.0</slaveVolume>`.
 pub fn parse_slave_volume(xml: &str) -> Result<SlaveVolume> {
+    if let Some(msg) = parse_error_message(xml) {
+        return Err(Error::Refused(msg));
+    }
     let mut reader = Reader::from_str(xml);
+    let mut saw_elem = false;
     let mut in_elem = false;
+    let mut depth: usize = 0;
     let mut min: Option<f32> = None;
     let mut max: Option<f32> = None;
     let mut step: Option<f32> = None;
@@ -332,19 +386,25 @@ pub fn parse_slave_volume(xml: &str) -> Result<SlaveVolume> {
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) if local_name(e.name().as_ref()) == "slaveVolume" => {
-                let attrs = attributes(&e);
-                min = attrs.get("min").and_then(|v| finite_f32(v));
-                max = attrs.get("max").and_then(|v| finite_f32(v));
-                step = attrs.get("step").and_then(|v| finite_f32(v));
-                in_elem = true;
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                if local_name(e.name().as_ref()) == "slaveVolume" && !saw_elem {
+                    let attrs = attributes(&e);
+                    min = attrs.get("min").and_then(|v| finite_f32(v));
+                    max = attrs.get("max").and_then(|v| finite_f32(v));
+                    step = attrs.get("step").and_then(|v| finite_f32(v));
+                    saw_elem = true;
+                    in_elem = true;
+                }
             }
-            Ok(Event::Empty(e)) if local_name(e.name().as_ref()) == "slaveVolume" => {
-                let attrs = attributes(&e);
-                min = attrs.get("min").and_then(|v| finite_f32(v));
-                max = attrs.get("max").and_then(|v| finite_f32(v));
-                step = attrs.get("step").and_then(|v| finite_f32(v));
-                break;
+            Ok(Event::Empty(e)) => {
+                if local_name(e.name().as_ref()) == "slaveVolume" && !saw_elem {
+                    let attrs = attributes(&e);
+                    min = attrs.get("min").and_then(|v| finite_f32(v));
+                    max = attrs.get("max").and_then(|v| finite_f32(v));
+                    step = attrs.get("step").and_then(|v| finite_f32(v));
+                    saw_elem = true;
+                }
             }
             Ok(Event::Text(e)) if in_elem => {
                 text.push_str(e.as_ref());
@@ -352,11 +412,25 @@ pub fn parse_slave_volume(xml: &str) -> Result<SlaveVolume> {
             Ok(Event::GeneralRef(e)) if in_elem => {
                 text.push_str(&entity(e.as_ref()));
             }
-            Ok(Event::End(e)) if local_name(e.name().as_ref()) == "slaveVolume" => break,
+            Ok(Event::End(e)) => {
+                depth = depth.saturating_sub(1);
+                if local_name(e.name().as_ref()) == "slaveVolume" {
+                    in_elem = false;
+                }
+            }
             Ok(Event::Eof) => break,
             Err(err) => return Err(Error::Screen(format!("malformed slaveVolume XML: {err}"))),
             _ => {}
         }
+    }
+
+    if !saw_elem {
+        return Err(Error::Screen("expected <slaveVolume> document".to_owned()));
+    }
+    if depth != 0 || in_elem {
+        return Err(Error::Screen(
+            "truncated slaveVolume XML: unclosed element at EOF".to_owned(),
+        ));
     }
 
     let db = finite_f32(&text).unwrap_or(0.0);
@@ -383,19 +457,31 @@ pub struct UnpairedSlave {
 /// Parse `<unpairedSlaves><unpairedSlave .../></unpairedSlaves>`.
 pub fn parse_unpaired_slaves(xml: &str) -> Result<Vec<UnpairedSlave>> {
     const MAX_SLAVES: usize = 64;
+    if let Some(msg) = parse_error_message(xml) {
+        return Err(Error::Refused(msg));
+    }
     let mut reader = Reader::from_str(xml);
     let mut out = Vec::new();
     let mut saw_root = false;
+    let mut depth: usize = 0;
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e) | Event::Empty(e)) => {
+            Ok(ev @ (Event::Start(_) | Event::Empty(_))) => {
+                let closed = matches!(ev, Event::Empty(_));
+                if !closed {
+                    depth += 1;
+                }
+                let e = match &ev {
+                    Event::Start(e) | Event::Empty(e) => e,
+                    _ => unreachable!(),
+                };
                 let qname = e.name();
                 let tag = local_name(qname.as_ref());
                 if tag == "unpairedSlaves" {
                     saw_root = true;
                 } else if tag == "unpairedSlave" && out.len() < MAX_SLAVES {
-                    let attrs = attributes(&e);
+                    let attrs = attributes(e);
                     if let Some(pair_url) = attrs.get("pairUrl").filter(|u| !u.is_empty()) {
                         out.push(UnpairedSlave {
                             brand: attrs.get("brand").cloned().unwrap_or_default(),
@@ -412,6 +498,9 @@ pub fn parse_unpaired_slaves(xml: &str) -> Result<Vec<UnpairedSlave>> {
                     }
                 }
             }
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+            }
             Ok(Event::Eof) => break,
             Err(err) => {
                 return Err(Error::Screen(format!(
@@ -425,6 +514,11 @@ pub fn parse_unpaired_slaves(xml: &str) -> Result<Vec<UnpairedSlave>> {
     if !saw_root && out.is_empty() {
         return Err(Error::Screen(
             "expected <unpairedSlaves> document".to_owned(),
+        ));
+    }
+    if depth != 0 {
+        return Err(Error::Screen(
+            "truncated unpairedSlaves XML: unclosed element at EOF".to_owned(),
         ));
     }
     Ok(out)
@@ -445,6 +539,11 @@ pub(crate) fn parse_error_message(xml: &str) -> Option<String> {
     let mut text = String::new();
     let mut attr_msg: Option<String> = None;
 
+    let clean_msg = |raw: &str| {
+        let s = crate::client::snippet(raw.trim());
+        if s.is_empty() { None } else { Some(s) }
+    };
+
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) if local_name(e.name().as_ref()) == "error" => {
@@ -460,8 +559,7 @@ pub(crate) fn parse_error_message(xml: &str) -> Option<String> {
                 return attrs
                     .get("message")
                     .or_else(|| attrs.get("detail"))
-                    .cloned()
-                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|s| clean_msg(s))
                     .or_else(|| Some("the player rejected the request".to_owned()));
             }
             Ok(Event::Text(e)) if in_error => {
@@ -471,12 +569,12 @@ pub(crate) fn parse_error_message(xml: &str) -> Option<String> {
                 text.push_str(&entity(e.as_ref()));
             }
             Ok(Event::End(e)) if local_name(e.name().as_ref()) == "error" => {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_owned());
+                if let Some(msg) = clean_msg(&text) {
+                    return Some(msg);
                 }
                 return attr_msg
-                    .filter(|s| !s.trim().is_empty())
+                    .as_deref()
+                    .and_then(clean_msg)
                     .or_else(|| Some("the player rejected the request".to_owned()));
             }
             Ok(Event::Eof) | Err(_) => return None,
@@ -492,47 +590,69 @@ pub fn parse_add_slave(xml: &str) -> Result<Option<PairedZoneSlave>> {
     }
 
     let mut reader = Reader::from_str(xml);
+    let mut depth: usize = 0;
+    let mut found: Option<PairedZoneSlave> = None;
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e) | Event::Empty(e))
-                if local_name(e.name().as_ref()) == "zoneSlave" =>
-            {
-                let attrs = attributes(&e);
-                let host = attrs
-                    .get("id")
-                    .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
-                    .map(|ip| ip.to_canonical());
-                let port = attrs
-                    .get("port")
-                    .and_then(|s| s.trim().parse::<u16>().ok())
-                    .unwrap_or(crate::DEFAULT_PORT);
-                if let Some(host) = host
-                    && port != 0
-                {
-                    let broadcast = matches!(host, std::net::IpAddr::V4(v4) if v4.is_broadcast());
-                    if !host.is_unspecified() && !host.is_multicast() && !broadcast {
-                        return Ok(Some(PairedZoneSlave {
-                            id: DeviceId::new(host, port),
-                            channel_mode: attrs.get("channelMode").cloned(),
-                            pair_slave: matches!(
-                                attrs.get("pairSlave").map(String::as_str),
-                                Some("true" | "1")
-                            ),
-                        }));
+            Ok(ev @ (Event::Start(_) | Event::Empty(_))) => {
+                let closed = matches!(ev, Event::Empty(_));
+                if !closed {
+                    depth += 1;
+                }
+                let e = match &ev {
+                    Event::Start(e) | Event::Empty(e) => e,
+                    _ => unreachable!(),
+                };
+                if found.is_none() && local_name(e.name().as_ref()) == "zoneSlave" {
+                    let attrs = attributes(e);
+                    let host = attrs
+                        .get("id")
+                        .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+                        .map(|ip| ip.to_canonical());
+                    let port = attrs
+                        .get("port")
+                        .and_then(|s| s.trim().parse::<u16>().ok())
+                        .unwrap_or(crate::DEFAULT_PORT);
+                    if let Some(host) = host
+                        && port != 0
+                    {
+                        let broadcast =
+                            matches!(host, std::net::IpAddr::V4(v4) if v4.is_broadcast());
+                        if !host.is_unspecified() && !host.is_multicast() && !broadcast {
+                            found = Some(PairedZoneSlave {
+                                id: DeviceId::new(host, port),
+                                channel_mode: attrs.get("channelMode").cloned(),
+                                pair_slave: matches!(
+                                    attrs.get("pairSlave").map(String::as_str),
+                                    Some("true" | "1")
+                                ),
+                            });
+                        }
                     }
                 }
             }
-            Ok(Event::Eof) => return Ok(None),
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
             Err(err) => return Err(Error::Screen(format!("malformed addSlave XML: {err}"))),
             _ => {}
         }
     }
+    if depth != 0 {
+        return Err(Error::Screen(
+            "truncated addSlave XML: unclosed element at EOF".to_owned(),
+        ));
+    }
+    Ok(found)
 }
 
 /// Quick audio preset / listening mode setting served at `audioPresetUrl`
 /// (e.g. Music / TV / Movie / Late Night / Dirac Live slots).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AudioPreset {
+    /// JSON field name expected when posting the selected value (defaults to `"preset"`).
+    pub name: String,
     pub display_name: String,
     pub current: Option<String>,
     pub url: Option<String>,
@@ -549,26 +669,57 @@ pub struct AudioPresetOption {
 /// Parse `<setting displayName="..." value="..." url="..."><value name="..." displayName="..."/></setting>`.
 pub fn parse_audio_preset(xml: &str) -> Result<AudioPreset> {
     const MAX_OPTIONS: usize = 64;
+    if let Some(msg) = parse_error_message(xml) {
+        return Err(Error::Refused(msg));
+    }
     let mut reader = Reader::from_str(xml);
     let mut out = AudioPreset::default();
     let mut saw_setting = false;
+    let mut in_setting = false;
+    let mut depth: usize = 0;
+    let mut group_urls: Vec<Option<String>> = Vec::new();
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e) | Event::Empty(e)) => {
+            Ok(ev @ (Event::Start(_) | Event::Empty(_))) => {
+                let closed = matches!(ev, Event::Empty(_));
+                if !closed {
+                    depth += 1;
+                }
+                let e = match &ev {
+                    Event::Start(e) | Event::Empty(e) => e,
+                    _ => unreachable!(),
+                };
                 let qname = e.name();
                 let tag = local_name(qname.as_ref());
-                if tag == "setting" && !saw_setting {
+                if tag == "menuGroup" {
+                    let attrs = attributes(e);
+                    let url = attrs.get("url").filter(|u| !u.trim().is_empty()).cloned();
+                    if !closed {
+                        group_urls.push(url);
+                    }
+                } else if tag == "setting" && !saw_setting {
                     saw_setting = true;
-                    let attrs = attributes(&e);
+                    in_setting = !closed;
+                    let attrs = attributes(e);
+                    out.name = attrs
+                        .get("name")
+                        .filter(|n| !n.trim().is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| "preset".to_owned());
                     out.display_name = attrs
                         .get("displayName")
+                        .filter(|d| !d.trim().is_empty())
                         .cloned()
                         .unwrap_or_else(|| "Audio Preset".to_owned());
                     out.current = attrs.get("value").cloned();
-                    out.url = attrs.get("url").cloned();
-                } else if tag == "value" && saw_setting && out.options.len() < MAX_OPTIONS {
-                    let attrs = attributes(&e);
+                    out.url = attrs
+                        .get("url")
+                        .filter(|u| !u.trim().is_empty())
+                        .cloned()
+                        .or_else(|| group_urls.iter().rev().find_map(|u| u.clone()));
+                } else if tag == "value" && in_setting && out.options.len() < MAX_OPTIONS {
+                    let attrs = attributes(e);
                     if let Some(name) = attrs.get("name").filter(|n| !n.is_empty()) {
                         let display_name = attrs
                             .get("displayName")
@@ -581,6 +732,16 @@ pub fn parse_audio_preset(xml: &str) -> Result<AudioPreset> {
                             icon: attrs.get("icon").cloned(),
                         });
                     }
+                }
+            }
+            Ok(Event::End(e)) => {
+                depth = depth.saturating_sub(1);
+                let qname = e.name();
+                let tag = local_name(qname.as_ref());
+                if tag == "setting" && in_setting {
+                    in_setting = false;
+                } else if tag == "menuGroup" {
+                    group_urls.pop();
                 }
             }
             Ok(Event::Eof) => break,
@@ -596,13 +757,18 @@ pub fn parse_audio_preset(xml: &str) -> Result<AudioPreset> {
             "expected <setting> audio preset document".to_owned(),
         ));
     }
+    if depth != 0 {
+        return Err(Error::Screen(
+            "truncated audio preset XML: unclosed element at EOF".to_owned(),
+        ));
+    }
     Ok(out)
 }
 
 /// Snapshot of Bluetooth output devices returned by `/BTDevices`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BluetoothDevices {
-    pub etag: Option<u32>,
+    pub etag: Option<String>,
     pub connecting: bool,
     pub devices: Vec<BluetoothDevice>,
 }
@@ -622,25 +788,40 @@ pub struct BluetoothDevice {
 /// Parse `<btdevices etag="..." connecting="..."><device .../></btdevices>`.
 pub fn parse_bluetooth_devices(xml: &str) -> Result<BluetoothDevices> {
     const MAX_BT_DEVICES: usize = 128;
+    if let Some(msg) = parse_error_message(xml) {
+        return Err(Error::Refused(msg));
+    }
     let mut reader = Reader::from_str(xml);
     let mut out = BluetoothDevices::default();
     let mut saw_root = false;
+    let mut depth: usize = 0;
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e) | Event::Empty(e)) => {
+            Ok(ev @ (Event::Start(_) | Event::Empty(_))) => {
+                let closed = matches!(ev, Event::Empty(_));
+                if !closed {
+                    depth += 1;
+                }
+                let e = match &ev {
+                    Event::Start(e) | Event::Empty(e) => e,
+                    _ => unreachable!(),
+                };
                 let qname = e.name();
                 let tag = local_name(qname.as_ref());
                 if tag == "btdevices" {
                     saw_root = true;
-                    let attrs = attributes(&e);
-                    out.etag = attrs.get("etag").and_then(|s| s.trim().parse().ok());
+                    let attrs = attributes(e);
+                    out.etag = attrs
+                        .get("etag")
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
                     out.connecting = matches!(
                         attrs.get("connecting").map(String::as_str),
                         Some("true" | "1")
                     );
                 } else if tag == "device" && out.devices.len() < MAX_BT_DEVICES {
-                    let attrs = attributes(&e);
+                    let attrs = attributes(e);
                     let id = attrs.get("id").cloned().unwrap_or_default();
                     if id.is_empty() {
                         continue;
@@ -670,6 +851,9 @@ pub fn parse_bluetooth_devices(xml: &str) -> Result<BluetoothDevices> {
                     });
                 }
             }
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+            }
             Ok(Event::Eof) => break,
             Err(err) => return Err(Error::Screen(format!("malformed btdevices XML: {err}"))),
             _ => {}
@@ -679,17 +863,24 @@ pub fn parse_bluetooth_devices(xml: &str) -> Result<BluetoothDevices> {
     if !saw_root {
         return Err(Error::Screen("expected <btdevices> document".to_owned()));
     }
+    if depth != 0 {
+        return Err(Error::Screen(
+            "truncated btdevices XML: unclosed element at EOF".to_owned(),
+        ));
+    }
     Ok(out)
 }
 
 // ── Fixed-group eligibility helpers ────────────────────────────────────────
 
 /// Whether `sync` is a standalone selectable player eligible to enter a new
-/// fixed group (not a hub, subwoofer, uninitialized, or already in a fixed group).
+/// fixed group (not a hub, subwoofer, uninitialized, waiting to pair with a
+/// factory secondary, or already grouped).
 pub fn is_standalone_candidate(sync: &SyncStatus) -> bool {
     sync.is_selectable()
         && !sync.is_subwoofer()
         && !sync.is_hub()
+        && !sync.needs_secondary_player()
         && !sync.is_in_fixed_group()
         && !sync.is_grouped()
 }
@@ -697,9 +888,11 @@ pub fn is_standalone_candidate(sync: &SyncStatus) -> bool {
 /// Whether `sync` advertises a given zone option position (e.g. `"left"`,
 /// `"right"`, `"front"`, `"side"`, `"side_left"`, `"side_right"`).
 pub fn has_zone_option(sync: &SyncStatus, pos: &str) -> bool {
-    sync.zone_options
-        .as_ref()
-        .is_some_and(|z| z.options.iter().any(|o| o.position == pos))
+    sync.zone_options.as_ref().is_some_and(|z| {
+        z.options
+            .iter()
+            .any(|o| o.position.trim().eq_ignore_ascii_case(pos))
+    })
 }
 
 /// Whether `sync` can serve as a zone master for `pos` (`zoneMaster="true"`).
@@ -707,7 +900,7 @@ pub fn can_master_zone_option(sync: &SyncStatus, pos: &str) -> bool {
     sync.zone_options.as_ref().is_some_and(|z| {
         z.options
             .iter()
-            .any(|o| o.position == pos && o.zone_master == Some(true))
+            .any(|o| o.position.trim().eq_ignore_ascii_case(pos) && o.zone_master == Some(true))
     })
 }
 
@@ -730,15 +923,34 @@ pub fn can_join_stereo_pair(sync: &SyncStatus) -> bool {
 /// Whether `sync` can participate in a Home Theater / Surround Group.
 pub fn can_join_surround(sync: &SyncStatus) -> bool {
     is_standalone_candidate(sync)
-        && (has_zone_option(sync, "front")
+        && (can_master_zone_option(sync, "front")
             || has_zone_option(sync, "side")
             || has_zone_option(sync, "side_left")
             || has_zone_option(sync, "side_right"))
 }
 
+fn are_distinct_standalone(selected: &[&SyncStatus]) -> bool {
+    if !selected.iter().all(|s| is_standalone_candidate(s)) {
+        return false;
+    }
+    for i in 0..selected.len() {
+        for j in (i + 1)..selected.len() {
+            if std::ptr::eq(selected[i], selected[j]) {
+                return false;
+            }
+            let a = selected[i].id.trim();
+            let b = selected[j].id.trim();
+            if !a.is_empty() && a == b {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Whether an exact set of selected players can form a Stereo Pair.
 pub fn valid_stereo_selection(selected: &[&SyncStatus]) -> bool {
-    if selected.len() != 2 {
+    if selected.len() != 2 || !are_distinct_standalone(selected) {
         return false;
     }
     let (a, b) = (selected[0], selected[1]);
@@ -776,7 +988,7 @@ pub fn can_be_surround_front_master(front: &SyncStatus, others: &[&SyncStatus]) 
 
 /// Whether an exact set of 2 or 3 players can form a Home Theater Group.
 pub fn valid_surround_selection(selected: &[&SyncStatus]) -> bool {
-    if !matches!(selected.len(), 2 | 3) {
+    if !matches!(selected.len(), 2 | 3) || !are_distinct_standalone(selected) {
         return false;
     }
     for (idx, &front) in selected.iter().enumerate() {
@@ -946,7 +1158,7 @@ mod tests {
             r#"<btdevices etag="4" connecting="false"><device id="00:11:22:33:44:55" name="HD 650" type="headphones" mac="00:11:22:33:44:55" paired="true" connecting="false" connected="true"/></btdevices>"#,
         )
         .unwrap();
-        assert_eq!(bt.etag, Some(4));
+        assert_eq!(bt.etag.as_deref(), Some("4"));
         assert!(!bt.connecting);
         assert_eq!(bt.devices.len(), 1);
         assert_eq!(bt.devices[0].name, "HD 650");
@@ -975,5 +1187,100 @@ mod tests {
         assert!(!valid_surround_selection(&[&soundbar, &flex_a]));
         assert!(can_be_surround_front_master(&soundbar, &[&amp]));
         assert!(!can_be_surround_front_master(&flex_a, &[&soundbar]));
+    }
+
+    #[test]
+    fn fixed_group_inference_validation_and_audio_preset_parsing() {
+        // "Side Left" in channel_name classifies as Surround, not Stereo.
+        assert_eq!(
+            FixedGroupKind::infer(None, Some("Side Left"), None),
+            FixedGroupKind::Surround
+        );
+        assert_eq!(
+            FixedGroupKind::infer(Some("left"), Some("Front Left"), None),
+            FixedGroupKind::Stereo
+        );
+
+        let a: DeviceId = "192.0.2.11:11000".parse().unwrap();
+        let b: DeviceId = "192.0.2.12:11000".parse().unwrap();
+
+        // Duplicate slaves rejected.
+        assert!(
+            FixedGroupSpec::MultiPlayer {
+                name: "Dup".into(),
+                slaves: vec![a, a],
+            }
+            .to_query()
+            .is_err()
+        );
+        // Surround rejects non-Front master and mismatched rear modes, normalizes -0.0.
+        assert!(
+            FixedGroupSpec::Surround {
+                name: "Bad".into(),
+                master_channel: ChannelMode::Left,
+                master_distance: 2.0,
+                slaves: vec![SurroundMember {
+                    id: a,
+                    channel: ChannelMode::Side,
+                    distance: 1.5,
+                }],
+            }
+            .to_query()
+            .is_err()
+        );
+        assert!(
+            FixedGroupSpec::Surround {
+                name: "Bad2".into(),
+                master_channel: ChannelMode::Front,
+                master_distance: 2.0,
+                slaves: vec![
+                    SurroundMember {
+                        id: a,
+                        channel: ChannelMode::SideLeft,
+                        distance: 1.5,
+                    },
+                    SurroundMember {
+                        id: b,
+                        channel: ChannelMode::SideLeft,
+                        distance: 1.5,
+                    },
+                ],
+            }
+            .to_query()
+            .is_err()
+        );
+        let ok = FixedGroupSpec::Surround {
+            name: "Cinema".into(),
+            master_channel: ChannelMode::Front,
+            master_distance: -0.0,
+            slaves: vec![SurroundMember {
+                id: a,
+                channel: ChannelMode::Side,
+                distance: -0.0,
+            }],
+        }
+        .to_query()
+        .unwrap();
+        assert!(ok.contains(&("distance", "0.0".into())));
+        assert!(ok.contains(&("slaveDistance", "0.0".into())));
+
+        // parse_audio_preset inherits menuGroup url, captures field name, stops at </setting>.
+        let preset = parse_audio_preset(
+            r#"<settings><menuGroup url="/AudioPreset"><setting id="ap" name="audioMode" value="movie"><value name="music" displayName="Music"/><value name="movie" displayName="Movie"/></setting><setting id="other"><value name="x" displayName="Other"/></setting></menuGroup></settings>"#,
+        )
+        .expect("audio preset");
+        assert_eq!(preset.url.as_deref(), Some("/AudioPreset"));
+        assert_eq!(preset.name, "audioMode");
+        assert_eq!(preset.current.as_deref(), Some("movie"));
+        assert_eq!(preset.options.len(), 2);
+
+        // Truncated XML rejected.
+        assert!(parse_audio_preset("<settings><setting id=\"ap\">").is_err());
+
+        // Duplicate player in stereo selection rejected.
+        let flex = sync_from(
+            r#"<SyncStatus etag="1" id="192.0.2.3:11000" name="Flex" model="P100" initialized="true"><zoneOptions><option>left</option><option>right</option></zoneOptions></SyncStatus>"#,
+        );
+        assert!(!valid_stereo_selection(&[&flex, &flex]));
     }
 }

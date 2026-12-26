@@ -291,7 +291,7 @@ Note that the queue keeps its position while a player is on an input: `pid` and
 | `/SetPreset` | `id=1..40`, `name=`, `url=`, `image=`, optional `volume=0..100`, `shuffle=1`, or `id=<n>&delete=1` to clear a slot |
 | `/AddSlave`, `/RemoveSlave` | ad-hoc (`slave`/`slaves`, `port`/`ports`) and fixed groups (`channelMode`, `group`, `slaves`, `ports`, `slaveChannelMode`, `distance`, `slaveDistance`, `pairSlave=1`); `force=1` on `/RemoveSlave` |
 | `/SlaveVolume` | `slave=<host>&port=<port>` (optional), `db=<val>` — read/set per-channel trim |
-| `/PlayTestSound` | `play=0|1`, `volume=`, `type=pinknoise`, optional `channel=` |
+| `/PlayTestSound` | `sound=0|1`, `volume=`, `type=pinknoise`, optional `channel=` |
 | `/GetUnpairedSlaves` | lists secondary speakers awaiting pairing (`pairUrl`) |
 | `/MovePlayback` | `id=<target host>&port=<target port>` — moves playback/queue to another player |
 | `/ExternalSource` | `id=<input id>` — switches chassis input |

@@ -381,7 +381,8 @@ impl Item {
     /// player described without enough to act on.
     pub fn search_url(&self, query: &str) -> Option<String> {
         let parameter = self.search_parameter()?;
-        let uri = self.action.as_ref()?.uri.as_deref()?;
+        let raw_uri = self.action.as_ref()?.uri.as_deref()?;
+        let uri = raw_uri.split('#').next().unwrap_or(raw_uri);
         let separator = if uri.contains('?') { '&' } else { '?' };
         let encoded = utf8_percent_encode(query, QUERY_VALUE);
         Some(format!("{uri}{separator}{parameter}={encoded}"))
@@ -495,7 +496,8 @@ impl Action {
     /// Build a GET URI for an SDUI `type="form"` action with percent-encoded
     /// query parameters appended to `self.uri`.
     pub fn build_form_uri(&self, values: &[(String, String)]) -> Option<String> {
-        let base = self.uri.as_deref().filter(|u| !u.is_empty())?;
+        let raw = self.uri.as_deref().filter(|u| !u.is_empty())?;
+        let base = raw.split('#').next().unwrap_or(raw);
         let mut out = base.to_owned();
         let mut sep = if out.contains('?') { '&' } else { '?' };
         for (name, value) in values {
@@ -945,6 +947,9 @@ fn start(
         }
 
         "expiry" => {
+            /// Upper bound on `<expiry seconds>` (30 days) so a hostile or
+            /// corrupted attribute cannot overflow `Instant` arithmetic.
+            const MAX_EXPIRY_SECONDS: u64 = 86_400 * 30;
             let mut a = attributes(e);
             if let Some(seconds) = a
                 .remove("seconds")
@@ -956,7 +961,10 @@ fn start(
                     Some("invalidate") => ExpiryAction::Invalidate,
                     _ => ExpiryAction::Refresh,
                 };
-                screen.expiry = Some(Expiry { seconds, on_expiry });
+                screen.expiry = Some(Expiry {
+                    seconds: seconds.min(MAX_EXPIRY_SECONDS),
+                    on_expiry,
+                });
             }
             stack.push(Ctx::Other);
         }
@@ -1159,7 +1167,7 @@ fn start(
                             "contextMenu" => ActionOwner::ItemContextMenu,
                             _ => ActionOwner::ItemAction,
                         }
-                    } else if section.is_some() {
+                    } else if section.is_some() && in_section(stack) {
                         ActionOwner::SectionAction
                     } else {
                         ActionOwner::Discard
@@ -1891,6 +1899,7 @@ pub fn jump_to(uri: &str, offset: u32) -> String {
 
 /// `uri` with `listContinuation` set to `at`, replacing any it already has.
 fn with_continuation(uri: &str, at: u32) -> String {
+    let uri = uri.split('#').next().unwrap_or(uri);
     let (path, query) = match uri.split_once('?') {
         Some((path, query)) => (path, query),
         None => return format!("{uri}?listContinuation={at}"),
@@ -3662,6 +3671,44 @@ mod tests {
         assert_eq!(
             app_act.desktop_install.as_deref(),
             Some("https://www.spotify.com/download")
+        );
+    }
+
+    #[test]
+    fn expiry_is_capped_and_fragments_stripped_from_uris() {
+        let xml =
+            r#"<screen screenTitle="T"><expiry seconds="999999999" onExpiry="refresh"/></screen>"#;
+        let screen = parse(xml).expect("parses");
+        assert_eq!(screen.expiry.expect("expiry").seconds, 30 * 24 * 60 * 60);
+
+        let mut search_item = Item {
+            kind: ItemKind::Search,
+            action: Some(Action {
+                uri: Some("/ui/Search#top".into()),
+                ..Action::default()
+            }),
+            ..Item::default()
+        };
+        search_item
+            .extra
+            .insert("parameterName".into(), "query".into());
+        assert_eq!(
+            search_item.search_url("jazz").as_deref(),
+            Some("/ui/Search?query=jazz")
+        );
+        assert_eq!(
+            jump_to("/ui/Artists?sort=az#frag", 30),
+            "/ui/Artists?sort=az&listContinuation=30"
+        );
+        let form = Action {
+            kind: ActionKind::Form,
+            uri: Some("/ui/Login#sec".into()),
+            ..Action::default()
+        };
+        assert_eq!(
+            form.build_form_uri(&[("user".into(), "alice".into())])
+                .as_deref(),
+            Some("/ui/Login?user=alice")
         );
     }
 }

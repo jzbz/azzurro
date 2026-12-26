@@ -312,6 +312,9 @@ component SettingRow inherits Rectangle {
     callback dual-numbered(float, float);
     callback help-clicked();
     callback typed(string);
+    // Enter pressed inside an `as-typed` text or password row, for forms that
+    // submit on Return rather than merely updating their field state.
+    callback submitted(string);
     // A letter typed into a text row that commits on Enter. The value has not
     // been asked for and must not be acted on; it is reported so that it
     // survives the row being built again. See `as-typed`.
@@ -404,6 +407,7 @@ component SettingRow inherits Rectangle {
                 || root.item.control == "cycle"
                 || root.item.control == "button"
                 || root.item.opens);
+        mouse-cursor: self.enabled ? pointer : default;
         clicked => { root.opened(); }
     }
 
@@ -437,8 +441,10 @@ component SettingRow inherits Rectangle {
             Rectangle {
                 width: 34px;
                 height: 34px;
-                border-radius: 5px;
-                background: Theme.raised;
+                border-radius: Theme.radius-art;
+                background: Theme.glass-surface;
+                border-width: 1px;
+                border-color: Theme.border;
 
                 Icon {
                     glyph: root.item.cover;
@@ -484,7 +490,7 @@ component SettingRow inherits Rectangle {
 
         if root.item.control == "range": HorizontalLayout {
             spacing: Theme.gap;
-            width: 210px;
+            width: 222px;
 
             Slider {
                 enabled: root.item.available;
@@ -500,32 +506,38 @@ component SettingRow inherits Rectangle {
             }
 
             Text {
-                text: root.item.value + root.item.units;
+                text: root.item.units == "" || root.item.units == "%"
+                    ? root.item.value + root.item.units
+                    : root.item.value + " " + root.item.units;
                 font-size: Theme.small-size;
                 color: Theme.faint;
                 vertical-alignment: center;
-                width: 46px;
+                width: 56px;
                 horizontal-alignment: right;
+                overflow: elide;
             }
         }
 
         if root.item.control == "dual-range": VerticalLayout {
             alignment: center;
-            spacing: 2px;
-            width: 224px;
+            spacing: 6px;
+            padding-top: Theme.tight;
+            padding-bottom: Theme.tight;
+            width: 236px;
 
             HorizontalLayout {
-                spacing: Theme.tight;
+                spacing: Theme.gap;
 
                 Text {
                     text: "Min";
                     font-size: Theme.micro-size;
                     color: Theme.faint;
-                    width: 24px;
+                    width: 28px;
                     vertical-alignment: center;
                 }
 
                 Slider {
+                    accessible-label: root.item.label + " minimum";
                     enabled: root.item.available;
                     minimum: root.item.minimum;
                     maximum: root.item.maximum;
@@ -541,17 +553,18 @@ component SettingRow inherits Rectangle {
             }
 
             HorizontalLayout {
-                spacing: Theme.tight;
+                spacing: Theme.gap;
 
                 Text {
                     text: "Max";
                     font-size: Theme.micro-size;
                     color: Theme.faint;
-                    width: 24px;
+                    width: 28px;
                     vertical-alignment: center;
                 }
 
                 Slider {
+                    accessible-label: root.item.label + " maximum";
                     enabled: root.item.available;
                     minimum: root.item.minimum;
                     maximum: root.item.maximum;
@@ -567,10 +580,13 @@ component SettingRow inherits Rectangle {
             }
 
             Text {
-                text: root.item.value + root.item.units;
+                text: root.item.units == "" || root.item.units == "%"
+                    ? root.item.value + root.item.units
+                    : root.item.value + " " + root.item.units;
                 font-size: Theme.micro-size;
                 color: Theme.faint;
                 horizontal-alignment: right;
+                overflow: elide;
             }
         }
 
@@ -616,7 +632,13 @@ component SettingRow inherits Rectangle {
                         root.drafted(t);
                     }
                 }
-                accepted(t) => { root.typed(t); }
+                accepted(t) => {
+                    if (root.item.as-typed) {
+                        root.submitted(t);
+                    } else {
+                        root.typed(t);
+                    }
+                }
                 key-pressed(event) => {
                     if (event.text == Key.Escape) {
                         root.escaped();
@@ -655,7 +677,13 @@ component SettingRow inherits Rectangle {
                         root.drafted(t);
                     }
                 }
-                accepted(t) => { root.typed(t); }
+                accepted(t) => {
+                    if (root.item.as-typed) {
+                        root.submitted(t);
+                    } else {
+                        root.typed(t);
+                    }
+                }
                 key-pressed(event) => {
                     if (event.text == Key.Escape) {
                         root.escaped();
@@ -706,6 +734,18 @@ component SettingRow inherits Rectangle {
             }
         }
 
+        if root.item.has-help: VerticalLayout {
+            alignment: center;
+
+            IconButton {
+                glyph: Icons.help;
+                label: "Help for " + root.item.label;
+                size: 26px;
+                glyph-size: 14px;
+                clicked => { root.help-clicked(); }
+            }
+        }
+
         if root.item.control == "link": VerticalLayout {
             alignment: center;
 
@@ -714,18 +754,6 @@ component SettingRow inherits Rectangle {
                 tint: Theme.faint;
                 width: 15px;
                 height: 15px;
-            }
-        }
-
-        if root.item.has-help: VerticalLayout {
-            alignment: center;
-
-            IconButton {
-                glyph: Icons.help;
-                label: "Open help";
-                size: 26px;
-                glyph-size: 14px;
-                clicked => { root.help-clicked(); }
             }
         }
     }
@@ -758,6 +786,7 @@ component NavRow inherits Rectangle {
 
     touch := TouchArea {
         enabled: !root.entry.header;
+        mouse-cursor: !root.entry.header ? pointer : default;
         clicked => { root.activate(); }
     }
 
@@ -772,7 +801,7 @@ component NavRow inherits Rectangle {
             : (touch.has-hover ? Theme.hover : transparent);
         border-width: 1px;
         border-color: root.entry.selected ? Theme.border-strong : transparent;
-        animate background { duration: Theme.quick; easing: ease-out; }
+        animate background, border-color { duration: Theme.quick; easing: ease-out; }
 
         // Inset accent pill bar on the left edge of the active selection.
         Rectangle {
@@ -836,6 +865,7 @@ component NavRow inherits Rectangle {
                     accessible-role: button;
                     accessible-label: root.entry.action;
                     accessible-action-default => { root.activate(); }
+                    mouse-cursor: pointer;
                     clicked => { root.activate(); }
                 }
             }
@@ -914,9 +944,10 @@ component DeviceCard inherits Rectangle {
         : (touch.has-hover ? Theme.hover : Theme.glass-surface);
     border-width: 1px;
     border-color: root.selected ? Theme.border-strong : Theme.border;
-    animate background { duration: Theme.quick; easing: ease-out; }
+    animate background, border-color { duration: Theme.quick; easing: ease-out; }
 
     touch := TouchArea {
+        mouse-cursor: pointer;
         clicked => { root.picked(); }
     }
 
@@ -1016,12 +1047,15 @@ component DeviceCard inherits Rectangle {
                 }
             }
 
-            if root.device.playing: Icon {
-                glyph: Icons.play;
-                tint: Theme.accent;
-                width: 13px;
-                height: 13px;
-                y: 4px;
+            if root.device.playing: VerticalLayout {
+                alignment: center;
+
+                Icon {
+                    glyph: Icons.sounding;
+                    tint: Theme.accent;
+                    width: 14px;
+                    height: 14px;
+                }
             }
 
             // Beside the play mark rather than in its place. A player that
@@ -1032,20 +1066,28 @@ component DeviceCard inherits Rectangle {
             // an update: that says not responding too while it reboots, and
             // it is coming back. Declared after the card's own touch area, so
             // the press is this button's and not a choice of the player.
-            if root.device.reachable && !root.device.upgrading: IconButton {
-                glyph: Icons.menu;
-                label: "Player controls";
-                size: 26px;
-                glyph-size: 14px;
-                clicked => { root.open-tools(); }
+            if root.device.reachable && !root.device.upgrading: VerticalLayout {
+                alignment: center;
+
+                IconButton {
+                    glyph: Icons.menu;
+                    label: "Controls for " + root.device.name;
+                    size: 26px;
+                    glyph-size: 14px;
+                    clicked => { root.open-tools(); }
+                }
             }
 
-            if !root.device.reachable && !root.device.upgrading: IconButton {
-                glyph: Icons.clear;
-                label: "Forget this player";
-                size: 26px;
-                glyph-size: 14px;
-                clicked => { root.forget(); }
+            if !root.device.reachable && !root.device.upgrading: VerticalLayout {
+                alignment: center;
+
+                IconButton {
+                    glyph: Icons.clear;
+                    label: "Forget " + root.device.name;
+                    size: 26px;
+                    glyph-size: 14px;
+                    clicked => { root.forget(); }
+                }
             }
         }
 
@@ -1070,37 +1112,55 @@ component DeviceCard inherits Rectangle {
             // beside it. Both are "what this player is doing"; while it is
             // rewriting its own firmware, that is the answer, and the row is
             // too narrow to carry two badges without one wrapping.
-            if root.device.upgrading: Badge {
-                label: root.device.upgrade-line;
-                tint: Theme.accent;
-                glyph: Icons.upgrade;
+            if root.device.upgrading: VerticalLayout {
+                alignment: center;
+
+                Badge {
+                    label: root.device.upgrade-line;
+                    tint: Theme.accent;
+                    glyph: Icons.upgrade;
+                }
             }
 
-            if !root.device.upgrading && root.device.role != "": Badge {
-                label: root.device.role;
-                tint: Theme.accent;
-                glyph: Icons.grouped;
+            if !root.device.upgrading && root.device.role != "": VerticalLayout {
+                alignment: center;
+
+                Badge {
+                    label: root.device.role;
+                    tint: Theme.accent;
+                    glyph: Icons.grouped;
+                }
             }
 
             Rectangle { horizontal-stretch: 1; }
 
-            if root.device.can-move-here: IconButton {
-                glyph: Icons.forward;
-                label: "Move playback here";
-                size: 26px;
-                glyph-size: 14px;
-                clicked => { root.move-playback(); }
+            if root.device.can-move-here: VerticalLayout {
+                alignment: center;
+
+                IconButton {
+                    glyph: Icons.swap;
+                    label: "Move playback to " + root.device.name;
+                    size: 26px;
+                    glyph-size: 14px;
+                    clicked => { root.move-playback(); }
+                }
             }
 
-            if root.device.groupable: IconButton {
-                glyph: root.device.in-group ? Icons.ungroup : Icons.group;
-                // The name follows the glyph, so it says what the press will
-                // do rather than what the player currently is.
-                label: root.device.in-group ? "Ungroup" : "Group with the selected player";
-                size: 26px;
-                glyph-size: 14px;
-                active: root.device.in-group;
-                clicked => { root.toggle-group(); }
+            if root.device.groupable: VerticalLayout {
+                alignment: center;
+
+                IconButton {
+                    glyph: root.device.in-group ? Icons.ungroup : Icons.group;
+                    // The name follows the glyph, so it says what the press will
+                    // do rather than what the player currently is.
+                    label: root.device.in-group
+                        ? "Ungroup " + root.device.name
+                        : "Group " + root.device.name + " with the selected player";
+                    size: 26px;
+                    glyph-size: 14px;
+                    active: root.device.in-group;
+                    clicked => { root.toggle-group(); }
+                }
             }
         }
     }
@@ -1128,6 +1188,8 @@ component StationRow inherits Rectangle {
     callback drag-moved(length);
     callback drag-done();
     callback drag-cancelled();
+    callback typing-changed(bool);
+    callback escaped();
 
     // Pressing the row plays the station, which is what it is for — but only
     // outside edit mode, where the row stops being a target and becomes a
@@ -1156,8 +1218,9 @@ component StationRow inherits Rectangle {
     border-width: 1px;
     border-color: root.lifted ? Theme.accent : Theme.border;
     drop-shadow-blur: root.lifted ? 16px : 0px;
-    drop-shadow-color: #00000066;
+    drop-shadow-color: Theme.shadow;
     animate background { duration: Theme.quick; easing: ease-out; }
+    animate y { duration: root.lifted ? 0ms : Theme.quick; easing: ease-out; }
 
     // Playing, when that is what a press means. Declared before the drag area
     // so the drag wins while editing; two touch areas over one row would
@@ -1229,9 +1292,18 @@ component StationRow inherits Rectangle {
                 // — all of them take it, and the name is finished whichever
                 // one it was.
                 changed has-focus => {
+                    root.typing-changed(self.has-focus);
                     if (!self.has-focus) {
                         root.settled();
                     }
+                }
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        root.settled();
+                        root.escaped();
+                        return EventResult.accept;
+                    }
+                    return EventResult.reject;
                 }
             }
 
@@ -1286,8 +1358,9 @@ component CustomiseRow inherits Rectangle {
     border-width: 1px;
     border-color: root.lifted ? Theme.accent : Theme.border;
     drop-shadow-blur: root.lifted ? 16px : 0px;
-    drop-shadow-color: #00000066;
+    drop-shadow-color: Theme.shadow;
     animate background { duration: Theme.quick; easing: ease-out; }
+    animate y { duration: root.lifted ? 0ms : Theme.quick; easing: ease-out; }
 
     touch := TouchArea {
         mouse-cursor: grab;
@@ -1382,6 +1455,9 @@ component TrackRow inherits Rectangle {
     // click. Queue rows are narrow and reordering by a twitch is worse than
     // needing a firmer gesture.
     property <bool> held: false;
+    property <bool> menu-hovered: false;
+    property <bool> row-hovered: touch.has-hover
+        || (!root.editing && !root.lifted && root.menu-hovered);
 
     height: 52px;
     border-radius: Theme.radius-small;
@@ -1389,14 +1465,15 @@ component TrackRow inherits Rectangle {
         ? Theme.raised
         : (root.track.live
             ? Theme.selected
-            : (touch.has-hover ? Theme.hover : transparent));
+            : (root.row-hovered ? Theme.hover : transparent));
     border-width: root.lifted ? 1px : 0px;
     border-color: Theme.accent;
     opacity: root.spent && !root.editing ? 0.5 : 1.0;
     drop-shadow-blur: root.lifted ? 16px : 0px;
-    drop-shadow-color: #00000066;
+    drop-shadow-color: Theme.shadow;
     animate background { duration: Theme.quick; easing: ease-out; }
     animate opacity { duration: Theme.quick; }
+    animate y { duration: root.lifted ? 0ms : Theme.quick; easing: ease-out; }
 
     touch := TouchArea {
         moved => {
@@ -1517,8 +1594,9 @@ component TrackRow inherits Rectangle {
                 label: "Actions for " + root.track.title;
                 size: 30px;
                 glyph-size: 15px;
-                opacity: touch.has-hover ? 1.0 : 0.45;
+                opacity: root.row-hovered ? 1.0 : 0.45;
                 animate opacity { duration: Theme.quick; }
+                changed hovered => { root.menu-hovered = self.hovered; }
                 clicked => {
                     root.open-menu(
                         root.absolute-position.y,
@@ -1593,6 +1671,7 @@ component QueueBand inherits HorizontalLayout {
 
     height: 26px;
     padding-left: Theme.gap;
+    padding-bottom: 4px;
 
     Text {
         text: root.label;
@@ -1627,6 +1706,11 @@ component BrowseRowView inherits Rectangle {
     // Album track rows carry a track number and no unique cover art; omit the
     // repeated generic music-note tile so the tracklist stays crisp and airy.
     property <bool> numbered-track: root.entry.track != "" && root.entry.is-glyph;
+    property <bool> play-hovered: false;
+    property <bool> menu-hovered: false;
+    property <bool> row-hovered: touch.has-hover
+        || (root.entry.has-play && root.play-hovered)
+        || (root.entry.has-menu && root.menu-hovered);
 
     height: root.entry.heading ? 30px : 52px;
     border-radius: Theme.radius-small;
@@ -1634,7 +1718,7 @@ component BrowseRowView inherits Rectangle {
         ? transparent
         : (root.entry.playing
             ? Theme.selected
-            : (touch.has-hover ? Theme.hover : transparent));
+            : (root.row-hovered ? Theme.hover : transparent));
     border-width: root.entry.playing && !root.entry.heading ? 1px : 0px;
     border-color: Theme.border;
     animate background { duration: Theme.quick; easing: ease-out; }
@@ -1644,6 +1728,7 @@ component BrowseRowView inherits Rectangle {
         // offers one — an album you can queue without opening — would
         // otherwise be a dead surface with a live pair of dots on it.
         enabled: (root.entry.actionable || root.entry.has-menu) && !root.entry.heading;
+        mouse-cursor: root.entry.actionable && !root.entry.heading ? pointer : default;
         clicked => {
             if (root.entry.actionable) {
                 root.activate();
@@ -1693,7 +1778,7 @@ component BrowseRowView inherits Rectangle {
                 height: 15px;
             }
 
-            if root.numbered-track && !root.entry.playing && root.entry.plays && touch.has-hover: Icon {
+            if root.numbered-track && !root.entry.playing && root.entry.plays && root.row-hovered: Icon {
                 x: (parent.width - self.width) / 2 + 1px;
                 glyph: Icons.play;
                 tint: Theme.text;
@@ -1701,7 +1786,7 @@ component BrowseRowView inherits Rectangle {
                 height: 13px;
             }
 
-            if !(root.numbered-track && (root.entry.playing || (root.entry.plays && touch.has-hover))): Text {
+            if !(root.numbered-track && (root.entry.playing || (root.entry.plays && root.row-hovered))): Text {
                 text: root.entry.track;
                 font-size: Theme.small-size;
                 font-weight: root.entry.playing ? 600 : 400;
@@ -1769,14 +1854,14 @@ component BrowseRowView inherits Rectangle {
                 if root.entry.plays && !root.entry.playing: Rectangle {
                     border-radius: Theme.radius-art;
                     background: #000000b8;
-                    opacity: touch.has-hover ? 1.0 : 0.0;
+                    opacity: root.row-hovered ? 1.0 : 0.0;
                     animate opacity { duration: Theme.quick; easing: ease-out; }
 
                     Icon {
                         // See the tile: a triangle looks off in a centered box.
                         x: (parent.width - self.width) / 2 + 1px;
                         glyph: Icons.play;
-                        tint: Theme.text;
+                        tint: Theme.on-scrim;
                         width: 15px;
                         height: 15px;
                     }
@@ -1840,8 +1925,10 @@ component BrowseRowView inherits Rectangle {
                 label: "Play " + root.entry.title;
                 size: 30px;
                 glyph-size: 14px;
-                opacity: touch.has-hover ? 1.0 : 0.65;
+                glyph-offset-x: 1px;
+                opacity: root.row-hovered ? 1.0 : 0.65;
                 animate opacity { duration: Theme.quick; }
+                changed hovered => { root.play-hovered = self.hovered; }
                 clicked => { root.play-clicked(); }
             }
         }
@@ -1857,8 +1944,9 @@ component BrowseRowView inherits Rectangle {
                 label: "Actions for " + root.entry.title;
                 size: 34px;
                 glyph-size: 16px;
-                opacity: touch.has-hover ? 1.0 : 0.5;
+                opacity: root.row-hovered ? 1.0 : 0.5;
                 animate opacity { duration: Theme.quick; }
+                changed hovered => { root.menu-hovered = self.hovered; }
                 clicked => {
                     root.open-menu(
                         root.absolute-position.y,
@@ -1874,7 +1962,7 @@ component BrowseRowView inherits Rectangle {
             alignment: center;
 
             Icon {
-                glyph: root.entry.playing ? Icons.play : Icons.forward;
+                glyph: root.entry.playing ? Icons.sounding : Icons.forward;
                 tint: root.entry.playing ? Theme.accent : Theme.faint;
                 width: 15px;
                 height: 15px;
@@ -1907,6 +1995,8 @@ component BrowseTile inherits Rectangle {
         }
     }
 
+    property <bool> dots-hovered: false;
+
     width: 128px;
     // Sized from the caption rather than fixed. At a fixed height the caption
     // was stretched to swallow whatever was left over — measured at 41px for a
@@ -1914,7 +2004,9 @@ component BrowseTile inherits Rectangle {
     // twice: once for the line it did not need and once for the slack.
     height: 6px + 116px + 7px + caption.preferred-height + 6px;
     border-radius: Theme.radius-small;
-    background: touch.has-hover ? Theme.hover : transparent;
+    background: touch.has-hover || (root.entry.has-menu && root.dots-hovered)
+        ? Theme.hover
+        : transparent;
     animate background { duration: Theme.quick; easing: ease-out; }
 
     // Declared before the contents on purpose. A later sibling sits
@@ -1924,6 +2016,7 @@ component BrowseTile inherits Rectangle {
     touch := TouchArea {
         // A tile with a menu but nowhere to go is still worth pressing.
         enabled: root.entry.actionable || root.entry.has-menu;
+        mouse-cursor: root.entry.actionable ? pointer : default;
         clicked => {
             if (root.entry.actionable) {
                 root.activate();
@@ -1955,7 +2048,7 @@ component BrowseTile inherits Rectangle {
             border-color: Theme.border;
             drop-shadow-blur: 14px;
             drop-shadow-offset-y: 5px;
-            drop-shadow-color: Theme.dark ? #00000048 : #0f172a18;
+            drop-shadow-color: Theme.shadow;
             clip: true;
 
             if root.entry.is-glyph: Rectangle {
@@ -2012,7 +2105,7 @@ component BrowseTile inherits Rectangle {
 
                 Icon {
                     glyph: Icons.menu;
-                    tint: Theme.text;
+                    tint: Theme.on-scrim;
                     width: 15px;
                     height: 15px;
                 }
@@ -2026,6 +2119,7 @@ component BrowseTile inherits Rectangle {
                             root.absolute-position.x + root.width);
                     }
                     mouse-cursor: pointer;
+                    changed has-hover => { root.dots-hovered = self.has-hover; }
                     clicked => {
                         root.open-menu(
                             root.absolute-position.y,
@@ -2066,7 +2160,7 @@ component BrowseTile inherits Rectangle {
                     // the box leaves it looking off.
                     x: (parent.width - self.width) / 2 + 1px;
                     glyph: Icons.play;
-                    tint: Theme.text;
+                    tint: Theme.on-scrim;
                     width: 18px;
                     height: 18px;
                 }
@@ -2147,16 +2241,18 @@ component ServiceChip inherits Rectangle {
     accessible-action-default => { root.activate(); }
 
     height: 32px;
-    width: caption.preferred-width + 50px;
+    width: chip-row.preferred-width;
     border-radius: Theme.radius-small;
     background: root.entry.selected
         ? Theme.accent-soft
-        : (touch.pressed ? Theme.pressed : (touch.has-hover ? Theme.hover : Theme.raised));
+        : (touch.pressed ? Theme.pressed : (touch.has-hover ? Theme.hover : Theme.glass-surface));
     border-width: 1px;
-    border-color: root.entry.selected ? Theme.accent : Theme.border;
-    animate background { duration: Theme.quick; easing: ease-out; }
+    border-color: root.entry.selected
+        ? Theme.accent
+        : (touch.has-hover ? Theme.border-strong : Theme.border);
+    animate background, border-color { duration: Theme.quick; easing: ease-out; }
 
-    HorizontalLayout {
+    chip-row := HorizontalLayout {
         alignment: center;
         spacing: 7px;
         padding-left: 12px;
@@ -2190,6 +2286,7 @@ component ServiceChip inherits Rectangle {
     }
 
     touch := TouchArea {
+        mouse-cursor: pointer;
         clicked => { root.activate(); }
     }
 }
@@ -2201,6 +2298,7 @@ component ServiceChip inherits Rectangle {
 // its frame.
 component SearchField inherits Rectangle {
     in property <string> prompt: "Search";
+    in property <image> glyph: Icons.search;
     in-out property <string> text;
     callback edited(string);
     callback accepted(string);
@@ -2249,7 +2347,7 @@ component SearchField inherits Rectangle {
             alignment: center;
 
             Icon {
-                glyph: Icons.search;
+                glyph: root.glyph;
                 tint: input.has-focus ? Theme.accent : Theme.faint;
                 width: 15px;
                 height: 15px;
@@ -2377,23 +2475,34 @@ component BrowseItemView inherits VerticalLayout {
         open-menu(y, right) => { root.open-menu(root.item.row.index, y, right); }
     }
 
-    if root.item.kind == 2: HorizontalLayout {
-        padding-left: Theme.pad;
-        padding-right: Theme.pad;
-        padding-bottom: Theme.pad;
-        spacing: Theme.gap;
-        alignment: start;
+    if root.item.kind == 2: Rectangle {
+        height: 44px;
+        clip: true;
 
-        // A strip runs across the pane and is a handful of chips wide, so it
-        // stays one item holding all of them — and a list of its own, which
-        // is what a reader stepping through the chips is actually inside.
-        accessible-role: list;
-        accessible-item-count: root.item.tiles.length;
+        Flickable {
+            width: 100%;
+            height: 100%;
+            content-width: chip-strip.preferred-width;
+            content-height: self.height;
 
-        for entry[i] in root.item.tiles: ServiceChip {
-            entry: entry;
-            accessible-item-index: i;
-            activate => { root.activate(entry.index); }
+            chip-strip := HorizontalLayout {
+                padding-left: Theme.pad;
+                padding-right: Theme.pad;
+                padding-bottom: Theme.pad;
+                spacing: Theme.gap;
+                alignment: start;
+
+                // A strip runs across the pane and scrolls horizontally if
+                // many services are active so chips never clip.
+                accessible-role: list;
+                accessible-item-count: root.item.tiles.length;
+
+                for entry[i] in root.item.tiles: ServiceChip {
+                    entry: entry;
+                    accessible-item-index: i;
+                    activate => { root.activate(entry.index); }
+                }
+            }
         }
     }
 
@@ -2443,6 +2552,7 @@ component BrowseItemView inherits VerticalLayout {
         }
 
         into := TouchArea {
+            mouse-cursor: pointer;
             clicked => { root.section-action(root.item.section); }
         }
     }
@@ -2499,6 +2609,7 @@ component BrowseItemView inherits VerticalLayout {
                     accessible-action-default => {
                         root.section-action(root.item.section);
                     }
+                    mouse-cursor: pointer;
                     clicked => { root.section-action(root.item.section); }
                 }
             }
@@ -2547,6 +2658,15 @@ component BrowseItemView inherits VerticalLayout {
                     }
                 }
             }
+        }
+
+        // Soft edge fade when scrolled right and earlier tiles sit off-left.
+        if shelf-scroll.content-width > shelf-scroll.width
+            && shelf-scroll.content-x < -4px: Rectangle {
+            x: 0px;
+            width: 52px;
+            height: parent.height;
+            background: @linear-gradient(90deg, Theme.shelf-fade 0%, transparent 100%);
         }
 
         // Soft edge fade when more tiles sit off to the right.
@@ -2697,6 +2817,8 @@ export component AppWindow inherits Window {
     in property <[SidebarRow]> sidebar;
     in property <[SettingItem]> settings;
     in property <bool> in-settings: false;
+    in property <bool> in-settings-nav: false;
+    in property <bool> in-help: false;
     // Whether the middle pane is showing the player's screens rather than one
     // of the app's own.
     //
@@ -2826,6 +2948,7 @@ export component AppWindow inherits Window {
     callback browse-screen-action(int);
     callback browse-back();
     callback browse-home();
+    callback go-home();
     callback browse-search(string);
     callback browse-search-done(string);
     callback browse-section(int);
@@ -2884,7 +3007,7 @@ export component AppWindow inherits Window {
     in property <image> cover-blur;
     in-out property <bool> queue-shown: true;
     callback now-playing-info();
-    callback now-playing-menu();
+    callback now-playing-menu(length, length);
     callback clear-autofill();
     callback mode-indicator-press();
     // Rearranging a screen's sections. The titles only — the ids they map to
@@ -2978,6 +3101,7 @@ export component AppWindow inherits Window {
     callback setting-dual-number(int, float, float);
     callback setting-help(int);
     callback setting-text(int, string);
+    callback setting-accepted(int, string);
     // What is in a settings text row that has not been sent. Nothing is
     // written for it; it is kept so that a row rebuilt under the caret comes
     // back with it. See `Drafts` on the Rust side.
@@ -3393,10 +3517,14 @@ export component AppWindow inherits Window {
                         return EventResult.accept;
                     }
                     if (event.text == "k" || event.text == "K" || event.text == "\u{b}") {
-                        root.browse-home();
+                        root.go-home();
                         return EventResult.accept;
                     }
                     if (event.text == "j" || event.text == "J" || event.text == "\u{a}") {
+                        if (root.queue-shown && root.queue-naming) {
+                            keys.focus();
+                            root.queue-naming = false;
+                        }
                         root.queue-shown = !root.queue-shown;
                         root.queue-shown-changed(root.queue-shown);
                         return EventResult.accept;
@@ -3632,6 +3760,7 @@ export component AppWindow inherits Window {
                             label: "My Stations",
                             cover: Icons.station,
                             is-glyph: true,
+                            selected: root.in-stations,
                         };
                         activate => { root.open-stations(); }
                     }
@@ -3641,6 +3770,7 @@ export component AppWindow inherits Window {
                             label: "Settings",
                             cover: Icons.settings,
                             is-glyph: true,
+                            selected: root.in-settings-nav,
                         };
                         activate => { root.open-settings(); }
                     }
@@ -3650,6 +3780,7 @@ export component AppWindow inherits Window {
                             label: "Help",
                             cover: Icons.help,
                             is-glyph: true,
+                            selected: root.in-help,
                         };
                         activate => { root.open-help(); }
                     }
@@ -3717,6 +3848,7 @@ export component AppWindow inherits Window {
                             horizontal-alignment: left;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
+                            min-width: 0px;
                             overflow: elide;
                         }
 
@@ -3791,6 +3923,7 @@ export component AppWindow inherits Window {
                                     accessible-label: "Music service";
                                     accessible-description: root.browse-service;
                                     accessible-action-default => { services.show(); }
+                                    mouse-cursor: pointer;
                                     clicked => { services.show(); }
                                 }
 
@@ -3802,11 +3935,20 @@ export component AppWindow inherits Window {
                                     close-policy: PopupClosePolicy.close-on-click-outside;
 
                                     Rectangle {
-                                        background: Theme.surface;
-                                        border-radius: Theme.radius-small;
+                                        background: Theme.popover;
+                                        border-radius: Theme.radius;
                                         border-width: 1px;
                                         border-color: Theme.border-strong;
+                                        drop-shadow-blur: 24px;
+                                        drop-shadow-color: Theme.shadow-strong;
                                         clip: true;
+
+                                        Rectangle {
+                                            y: 0;
+                                            height: 1px;
+                                            background: Theme.rim;
+                                            opacity: 0.65;
+                                        }
 
                                         Flickable {
                                             width: 100%;
@@ -3877,6 +4019,7 @@ export component AppWindow inherits Window {
                                                     }
 
                                                     row := TouchArea {
+                                                        mouse-cursor: pointer;
                                                         clicked => {
                                                             // Asked for before the
                                                             // popup goes: closing it
@@ -3895,14 +4038,18 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        if root.browse-pane && root.browse-screen-actions.length > 0: HorizontalLayout {
+                        if root.browse-pane && root.browse-screen-actions.length > 0: VerticalLayout {
                             alignment: center;
-                            spacing: Theme.tight;
 
-                            for act[i] in root.browse-screen-actions: PillButton {
-                                label: act.label;
-                                glyph: act.glyph;
-                                clicked => { root.browse-screen-action(act.index); }
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: Theme.tight;
+
+                                for act[i] in root.browse-screen-actions: PillButton {
+                                    label: act.label;
+                                    glyph: act.glyph;
+                                    clicked => { root.browse-screen-action(act.index); }
+                                }
                             }
                         }
                     }
@@ -4107,6 +4254,7 @@ export component AppWindow inherits Window {
                                         accessible-role: button;
                                         accessible-label: "Clear recent searches";
                                         accessible-action-default => { root.clear-recent(); }
+                                        mouse-cursor: pointer;
                                         clicked => { root.clear-recent(); }
                                     }
                                 }
@@ -4166,6 +4314,7 @@ export component AppWindow inherits Window {
                                 }
 
                                 again := TouchArea {
+                                    mouse-cursor: pointer;
                                     clicked => {
                                         root.browse-query = entry;
                                         root.browse-search(entry);
@@ -4207,7 +4356,7 @@ export component AppWindow inherits Window {
                             height: self.width;
                             drop-shadow-blur: 24px;
                             drop-shadow-offset-y: 10px;
-                            drop-shadow-color: Theme.dark ? #00000066 : #0f172a24;
+                            drop-shadow-color: Theme.shadow;
                         }
 
                         VerticalLayout {
@@ -4270,43 +4419,50 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if root.browse-pane && root.mode-indicator-text != "": Rectangle {
-                        height: 36px;
-                        border-radius: Theme.radius-small;
-                        background: Theme.selected;
-                        border-width: 1px;
-                        border-color: Theme.border-strong;
+                    if root.browse-pane && root.mode-indicator-text != "": HorizontalLayout {
+                        padding-left: Theme.room;
+                        padding-right: Theme.room;
+                        padding-bottom: Theme.gap;
 
-                        HorizontalLayout {
-                            padding-left: Theme.pad;
-                            padding-right: Theme.gap;
-                            spacing: Theme.gap;
+                        Rectangle {
+                            height: 40px;
+                            border-radius: Theme.radius-small;
+                            background: Theme.accent-soft;
+                            border-width: 1px;
+                            border-color: Theme.border-strong;
 
-                            VerticalLayout {
-                                alignment: center;
-                                Icon {
-                                    glyph: Icons.enqueue;
-                                    tint: Theme.accent;
-                                    width: 15px;
-                                    height: 15px;
+                            HorizontalLayout {
+                                padding-left: Theme.pad;
+                                padding-right: Theme.gap;
+                                spacing: Theme.gap;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Icon {
+                                        glyph: Icons.enqueue;
+                                        tint: Theme.accent;
+                                        width: 15px;
+                                        height: 15px;
+                                    }
                                 }
-                            }
 
-                            Text {
-                                text: root.mode-indicator-text;
-                                font-size: Theme.small-size;
-                                font-weight: 600;
-                                color: Theme.text;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                overflow: elide;
-                            }
+                                Text {
+                                    text: root.mode-indicator-text;
+                                    font-size: Theme.small-size;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    overflow: elide;
+                                }
 
-                            if root.mode-indicator-button != "": VerticalLayout {
-                                alignment: center;
-                                PillButton {
-                                    label: root.mode-indicator-button;
-                                    clicked => { root.mode-indicator-press(); }
+                                if root.mode-indicator-button != "": VerticalLayout {
+                                    alignment: center;
+                                    PillButton {
+                                        label: root.mode-indicator-button;
+                                        clicked => { root.mode-indicator-press(); }
+                                    }
                                 }
                             }
                         }
@@ -4701,71 +4857,77 @@ export component AppWindow inherits Window {
                     // Two reasons: a wheel over the time must not also scroll
                     // the page, and a virtualized row can carry the focused
                     // field away with it when it goes off screen.
-                    if root.alarm-editing: Panel {
-                        VerticalLayout {
-                            padding: Theme.room;
-                            spacing: Theme.pad;
+                    if root.alarm-editing: HorizontalLayout {
+                        padding-left: Theme.room;
+                        padding-right: Theme.room;
+                        padding-bottom: Theme.gap;
 
-                            HorizontalLayout {
-                                spacing: Theme.room;
-                                alignment: start;
-
-                                VerticalLayout {
-                                    spacing: Theme.tight;
-                                    alignment: start;
-
-                                    SectionLabel { text: "STARTS"; }
-
-                                    TimeField {
-                                        hour: root.alarm-hour;
-                                        minute: root.alarm-minute;
-                                        changed(h, m) => { root.alarm-start-changed(h, m); }
-                                    }
-                                }
-
-                                // Only on a schedule, and only where the
-                                // player said it can do them at all — the
-                                // Stops row below is what turns one into the
-                                // other.
-                                if root.alarm-schedule: VerticalLayout {
-                                    spacing: Theme.tight;
-                                    alignment: start;
-
-                                    SectionLabel { text: "STOPS"; }
-
-                                    TimeField {
-                                        hour: root.alarm-end-hour;
-                                        minute: root.alarm-end-minute;
-                                        changed(h, m) => { root.alarm-end-changed(h, m); }
-                                    }
-                                }
-                            }
-
+                        Panel {
                             VerticalLayout {
-                                spacing: Theme.gap;
+                                padding: Theme.room;
+                                spacing: Theme.pad;
 
                                 HorizontalLayout {
-                                    spacing: Theme.gap;
+                                    spacing: Theme.room;
                                     alignment: start;
 
-                                    SectionLabel { text: "REPEAT"; }
+                                    VerticalLayout {
+                                        spacing: Theme.tight;
+                                        alignment: start;
 
-                                    // Read back in words. Seven dark chips do
-                                    // not say "once", and that is what no day
-                                    // set actually means to the player.
-                                    Text {
-                                        text: root.alarm-repeat;
-                                        font-size: Theme.micro-size;
-                                        color: Theme.dim;
-                                        vertical-alignment: center;
+                                        SectionLabel { text: "STARTS"; }
+
+                                        TimeField {
+                                            hour: root.alarm-hour;
+                                            minute: root.alarm-minute;
+                                            changed(h, m) => { root.alarm-start-changed(h, m); }
+                                        }
+                                    }
+
+                                    // Only on a schedule, and only where the
+                                    // player said it can do them at all — the
+                                    // Stops row below is what turns one into the
+                                    // other.
+                                    if root.alarm-schedule: VerticalLayout {
+                                        spacing: Theme.tight;
+                                        alignment: start;
+
+                                        SectionLabel { text: "STOPS"; }
+
+                                        TimeField {
+                                            hour: root.alarm-end-hour;
+                                            minute: root.alarm-end-minute;
+                                            changed(h, m) => { root.alarm-end-changed(h, m); }
+                                        }
                                     }
                                 }
 
-                                DayPicker {
-                                    letters: root.alarm-letters;
-                                    names: root.alarm-day-names;
-                                    days: root.alarm-days;
-                                    toggled(i) => { root.alarm-day-toggled(i); }
+                                VerticalLayout {
+                                    spacing: Theme.gap;
+
+                                    HorizontalLayout {
+                                        spacing: Theme.gap;
+                                        alignment: start;
+
+                                        SectionLabel { text: "REPEAT"; }
+
+                                        // Read back in words. Seven dark chips do
+                                        // not say "once", and that is what no day
+                                        // set actually means to the player.
+                                        Text {
+                                            text: root.alarm-repeat;
+                                            font-size: Theme.micro-size;
+                                            color: Theme.dim;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    DayPicker {
+                                        letters: root.alarm-letters;
+                                        names: root.alarm-day-names;
+                                        days: root.alarm-days;
+                                        toggled(i) => { root.alarm-day-toggled(i); }
+                                    }
                                 }
                             }
                         }
@@ -4796,8 +4958,18 @@ export component AppWindow inherits Window {
                             new-name := LineEdit {
                                 placeholder-text: "Name (optional)";
                                 font-size: Theme.small-size;
-                                width: 200px;
+                                horizontal-stretch: 1;
+                                min-width: 110px;
+                                max-width: 220px;
                                 accepted => { new-url.focus(); }
+                                key-pressed(event) => {
+                                    if (event.text == Key.Escape) {
+                                        root.station-typing = false;
+                                        keys.focus();
+                                        return EventResult.accept;
+                                    }
+                                    return EventResult.reject;
+                                }
                                 // Both boxes answer for the pair, since either
                                 // holding the caret is a reason to leave it
                                 // where it is. See `station-typing`.
@@ -4810,7 +4982,7 @@ export component AppWindow inherits Window {
                             new-url := LineEdit {
                                 placeholder-text: "Enter a http or https address.";
                                 font-size: Theme.small-size;
-                                horizontal-stretch: 1;
+                                horizontal-stretch: 2;
                                 // A LineEdit asks to be as wide as what is in
                                 // it, so in a stretchy row the box grew as the
                                 // address was typed and the row rearranged
@@ -4823,6 +4995,14 @@ export component AppWindow inherits Window {
                                         new-name.text = "";
                                         self.text = "";
                                     }
+                                }
+                                key-pressed(event) => {
+                                    if (event.text == Key.Escape) {
+                                        root.station-typing = false;
+                                        keys.focus();
+                                        return EventResult.accept;
+                                    }
+                                    return EventResult.reject;
                                 }
                                 changed has-focus => {
                                     root.station-typing =
@@ -4930,6 +5110,11 @@ export component AppWindow inherits Window {
                                         renamed(name) => { root.station-rename(i, name); }
                                         settled => { root.station-renamed(); }
                                         remove => { root.station-remove(i); }
+                                        typing-changed(f) => { root.station-typing = f; }
+                                        escaped => {
+                                            root.station-typing = false;
+                                            keys.focus();
+                                        }
                                         drag-moved(offset) => {
                                             if (station-list.from-row < 0) {
                                                 station-list.from-row = i;
@@ -4973,6 +5158,7 @@ export component AppWindow inherits Window {
                             dual-numbered(lo, hi) => { root.setting-dual-number(item.index, lo, hi); }
                             help-clicked => { root.setting-help(item.index); }
                             typed(t) => { root.setting-text(item.index, t); }
+                            submitted(t) => { root.setting-accepted(item.index, t); }
                             drafted(t) => { root.setting-drafted(item.index, t); }
                             caret => { root.settings-typing = true; }
                             opened => { root.setting-open(item.index); }
@@ -4982,6 +5168,7 @@ export component AppWindow inherits Window {
                             // destroyed while it still holds the caret leaves
                             // the window with nothing focused at all.
                             escaped => {
+                                root.settings-typing = false;
                                 keys.focus();
                                 root.setting-escaped(item.index);
                             }
@@ -5262,14 +5449,20 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            IconButton {
+                            np-menu-btn := IconButton {
                                 glyph: Icons.menu;
                                 label: "More options for what is playing";
                                 framed: true;
                                 size: 30px;
                                 glyph-size: 14px;
                                 enabled: root.has-selection && root.current.reachable;
-                                clicked => { root.now-playing-menu(); }
+                                clicked => {
+                                    root.queue-menu-y = np-menu-btn.absolute-position.y;
+                                    root.queue-menu-right = np-menu-btn.absolute-position.x + np-menu-btn.width;
+                                    root.now-playing-menu(
+                                        np-menu-btn.absolute-position.y,
+                                        np-menu-btn.absolute-position.x + np-menu-btn.width);
+                                }
                             }
 
                             IconButton {
@@ -5376,13 +5569,14 @@ export component AppWindow inherits Window {
 
                                     Rectangle {
                                         height: 30px;
-                                        width: Math.min(signal-row.preferred-width + 22px, Math.max(120px, np-stage.pane-w * 0.45));
+                                        width: Math.min(signal-row.preferred-width, Math.max(120px, np-stage.pane-w * 0.45));
                                         border-radius: Theme.radius-small;
                                         background: signal-touch.pressed
                                             ? Theme.pressed
                                             : (signal-touch.has-hover ? Theme.hover : Theme.glass-surface);
                                         border-width: 1px;
                                         border-color: Theme.border-strong;
+                                        clip: true;
                                         animate background { duration: Theme.quick; easing: ease-out; }
 
                                         signal-row := HorizontalLayout {
@@ -5505,6 +5699,13 @@ export component AppWindow inherits Window {
                                         }
 
                                         next-one := TouchArea {
+                                            accessible-role: button;
+                                            accessible-label: "Play " + root.queue[root.queue-cursor + 1].title;
+                                            accessible-action-default => {
+                                                root.play-track(
+                                                    root.current.id,
+                                                    root.queue[root.queue-cursor + 1].id);
+                                            }
                                             mouse-cursor: pointer;
                                             clicked => {
                                                 root.play-track(
@@ -5544,6 +5745,13 @@ export component AppWindow inherits Window {
                                         }
 
                                         next-two := TouchArea {
+                                            accessible-role: button;
+                                            accessible-label: "Play " + root.queue[root.queue-cursor + 2].title;
+                                            accessible-action-default => {
+                                                root.play-track(
+                                                    root.current.id,
+                                                    root.queue[root.queue-cursor + 2].id);
+                                            }
                                             mouse-cursor: pointer;
                                             clicked => {
                                                 root.play-track(
@@ -5616,10 +5824,12 @@ export component AppWindow inherits Window {
                                     overflow: elide;
                                 }
 
-                                Text {
-                                    text: root.current.album == ""
-                                        ? root.current.artist
-                                        : root.current.artist + " \u{00B7} " + root.current.album;
+                                if root.current.artist != "" || root.current.album != "": Text {
+                                    text: root.current.artist == ""
+                                        ? root.current.album
+                                        : (root.current.album == ""
+                                            ? root.current.artist
+                                            : root.current.artist + " \u{00B7} " + root.current.album);
                                     font-size: Theme.body-size;
                                     color: Theme.dim;
                                     horizontal-alignment: center;
@@ -5632,11 +5842,15 @@ export component AppWindow inherits Window {
 
                                     Rectangle {
                                         height: 28px;
-                                        width: Math.min(compact-signal.preferred-width + 20px, Math.max(120px, np-stage.pane-w - 40px));
+                                        width: Math.min(compact-signal.preferred-width, Math.max(120px, np-stage.pane-w - 40px));
                                         border-radius: Theme.radius-small;
-                                        background: Theme.glass-surface;
+                                        background: compact-signal-touch.pressed
+                                            ? Theme.pressed
+                                            : (compact-signal-touch.has-hover ? Theme.hover : Theme.glass-surface);
                                         border-width: 1px;
                                         border-color: Theme.border-strong;
+                                        clip: true;
+                                        animate background { duration: Theme.quick; easing: ease-out; }
 
                                         compact-signal := HorizontalLayout {
                                             alignment: center;
@@ -5685,7 +5899,7 @@ export component AppWindow inherits Window {
                                             }
                                         }
 
-                                        TouchArea {
+                                        compact-signal-touch := TouchArea {
                                             accessible-role: button;
                                             accessible-label: "Technical details for this stream";
                                             accessible-action-default => {
@@ -6036,25 +6250,32 @@ export component AppWindow inherits Window {
 
                     HorizontalLayout {
                         padding-left: Theme.gap;
-                        spacing: Theme.tight;
+                        padding-right: Theme.gap;
+                        spacing: Theme.gap;
 
                         Text {
                             text: root.queue-title;
                             font-size: Theme.title-size;
                             font-weight: 600;
                             color: Theme.text;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
                             overflow: elide;
                         }
 
-                        Rectangle { horizontal-stretch: 1; }
+                        if root.queue-cursor >= 0 && root.queue.length > 0: VerticalLayout {
+                            alignment: center;
 
-                        if root.queue-cursor >= 0 && root.queue.length > 0: IconButton {
-                            glyph: Icons.sounding;
-                            label: "Jump to current track";
-                            size: 24px;
-                            glyph-size: 13px;
-                            clicked => {
-                                pane.jump-seq += 1;
+                            IconButton {
+                                glyph: Icons.locate;
+                                label: "Jump to current track";
+                                framed: true;
+                                size: 26px;
+                                glyph-size: 13px;
+                                clicked => {
+                                    pane.jump-seq += 1;
+                                }
                             }
                         }
 
@@ -6266,6 +6487,7 @@ export component AppWindow inherits Window {
 
                         name-field := SearchField {
                             prompt: "Name for this playlist";
+                            glyph: Icons.playlist;
                             // The caret goes in as the line appears: the line
                             // is there because Save was pressed, and pressing
                             // Save is asking to type a name.
@@ -6349,6 +6571,7 @@ export component AppWindow inherits Window {
                         }
 
                         HorizontalLayout {
+                            alignment: center;
                             spacing: Theme.gap;
 
                             PillButton {
@@ -6381,6 +6604,8 @@ export component AppWindow inherits Window {
                     // number it sends them. Edit is the exception it asks for:
                     // its action is a route into the client, not a request.
                     if pane.editing: HorizontalLayout {
+                        alignment: center;
+
                         PillButton {
                             label: "Done";
                             primary: true;
@@ -6406,7 +6631,7 @@ export component AppWindow inherits Window {
                     }
 
                     if !pane.editing && pane.asking < 0 && pane.naming < 0
-                        && root.queue-buttons-below.length > 0: HorizontalLayout {
+                        && (root.queue-buttons-below.length > 0 || root.queue-has-autofill): HorizontalLayout {
                         spacing: Theme.tight;
                         alignment: center;
                         padding-top: Theme.tight;
@@ -6420,14 +6645,8 @@ export component AppWindow inherits Window {
                             // flows.
                             clicked => { pane.press(button, root.queue-buttons.length + b); }
                         }
-                    }
 
-                    if !pane.editing && pane.asking < 0 && pane.naming < 0
-                        && root.queue-has-autofill: HorizontalLayout {
-                        alignment: center;
-                        padding-top: Theme.tight;
-
-                        PillButton {
+                        if root.queue-has-autofill: PillButton {
                             label: "Clear Autofill";
                             glyph: Icons.clear;
                             clicked => { root.clear-autofill(); }
@@ -6447,7 +6666,7 @@ export component AppWindow inherits Window {
             border-color: Theme.border-strong;
             drop-shadow-blur: 24px;
             drop-shadow-offset-y: 8px;
-            drop-shadow-color: Theme.dark ? #00000066 : #0f172a1c;
+            drop-shadow-color: Theme.shadow;
             clip: true;
 
             Rectangle {
@@ -6471,7 +6690,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
-                    padding-top: 3px;
+                    padding-top: 5px;
 
                     Scrubber {
                         label: "Position in the track";
@@ -6517,7 +6736,7 @@ export component AppWindow inherits Window {
                                     height: 48px;
                                     drop-shadow-blur: 10px;
                                     drop-shadow-offset-y: 3px;
-                                    drop-shadow-color: Theme.dark ? #00000059 : #0f172a1c;
+                                    drop-shadow-color: Theme.shadow;
                                 }
 
                                 // The record, large. Where the official
@@ -6533,6 +6752,7 @@ export component AppWindow inherits Window {
                                     accessible-action-default => {
                                         root.toggle-now-playing();
                                     }
+                                    mouse-cursor: pointer;
                                     clicked => { root.toggle-now-playing(); }
                                 }
                             }
@@ -6558,12 +6778,13 @@ export component AppWindow inherits Window {
                                 spacing: Theme.gap;
                                 alignment: start;
 
-                                Text {
+                                if root.current.artist != "": Text {
                                     text: root.current.artist;
                                     font-size: Theme.small-size;
                                     color: Theme.dim;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
                                     overflow: elide;
-                                    visible: root.current.artist != "";
                                 }
 
                                 if root.quality != "": VerticalLayout {
@@ -6573,9 +6794,12 @@ export component AppWindow inherits Window {
                                         height: 16px;
                                         width: format.preferred-width + 11px;
                                         border-radius: 4px;
-                                        background: Theme.glass-surface;
+                                        background: format-touch.pressed
+                                            ? Theme.pressed
+                                            : (format-touch.has-hover ? Theme.hover : Theme.glass-surface);
                                         border-width: 1px;
-                                        border-color: Theme.border;
+                                        border-color: format-touch.has-hover ? Theme.border-strong : Theme.border;
+                                        animate background, border-color { duration: Theme.quick; easing: ease-out; }
 
                                         format := Text {
                                             text: root.quality;
@@ -6587,7 +6811,7 @@ export component AppWindow inherits Window {
                                             horizontal-alignment: center;
                                         }
 
-                                        TouchArea {
+                                        format-touch := TouchArea {
                                             accessible-role: button;
                                             accessible-label: "Technical details for this stream";
                                             accessible-action-default => {
@@ -6629,23 +6853,64 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 alignment: center;
 
-                                HorizontalLayout {
-                                    spacing: 1px;
+                                if root.back-interval <= 0: IconButton {
+                                    glyph: Icons.previous;
+                                    label: "Previous track";
+                                    enabled: root.has-selection && root.current.reachable && root.can-go-back;
+                                    clicked => { root.back(root.current.id); }
+                                }
 
-                                    if root.back-interval > 0: Text {
-                                        text: "-" + root.back-interval;
-                                        font-size: Theme.micro-size;
-                                        font-weight: 600;
-                                        color: root.can-go-back ? Theme.dim : Theme.faint;
-                                        vertical-alignment: center;
+                                if root.back-interval > 0: Rectangle {
+                                    property <bool> step-enabled: root.has-selection && root.current.reachable && root.can-go-back;
+                                    accessible-role: button;
+                                    accessible-label: "Back " + root.back-interval + " seconds";
+                                    accessible-enabled: self.step-enabled;
+                                    accessible-action-default => {
+                                        if (self.step-enabled) {
+                                            root.back(root.current.id);
+                                        }
+                                    }
+                                    height: 32px;
+                                    width: back-step-row.preferred-width;
+                                    border-radius: self.height / 2;
+                                    background: !self.step-enabled
+                                        ? transparent
+                                        : (back-step-touch.pressed
+                                            ? Theme.pressed
+                                            : (back-step-touch.has-hover ? Theme.hover : transparent));
+                                    opacity: self.step-enabled ? 1.0 : 0.35;
+                                    animate background, opacity { duration: Theme.quick; easing: ease-out; }
+
+                                    back-step-row := HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 4px;
+                                        padding-left: 8px;
+                                        padding-right: 9px;
+
+                                        VerticalLayout {
+                                            alignment: center;
+
+                                            Icon {
+                                                glyph: Icons.reset;
+                                                width: 14px;
+                                                height: 14px;
+                                                tint: back-step-touch.has-hover ? Theme.text : Theme.dim;
+                                            }
+                                        }
+
+                                        Text {
+                                            accessible-role: none;
+                                            text: "-" + root.back-interval + "s";
+                                            font-size: Theme.micro-size;
+                                            font-weight: 600;
+                                            color: back-step-touch.has-hover ? Theme.text : Theme.dim;
+                                            vertical-alignment: center;
+                                        }
                                     }
 
-                                    IconButton {
-                                        glyph: Icons.previous;
-                                        label: root.back-interval > 0
-                                            ? "Back " + root.back-interval + " seconds"
-                                            : "Previous track";
-                                        enabled: root.has-selection && root.current.reachable && root.can-go-back;
+                                    back-step-touch := TouchArea {
+                                        enabled: parent.step-enabled;
+                                        mouse-cursor: self.enabled ? pointer : default;
                                         clicked => { root.back(root.current.id); }
                                     }
                                 }
@@ -6657,6 +6922,7 @@ export component AppWindow inherits Window {
                                 primary: true;
                                 size: 40px;
                                 glyph-size: 18px;
+                                glyph-offset-x: root.current.playing ? 0px : 1px;
                                 enabled: root.has-selection && root.current.reachable;
                                 clicked => { root.toggle(root.current.id); }
                             }
@@ -6664,24 +6930,65 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 alignment: center;
 
-                                HorizontalLayout {
-                                    spacing: 1px;
+                                if root.skip-interval <= 0: IconButton {
+                                    glyph: Icons.next;
+                                    label: "Next track";
+                                    enabled: root.has-selection && root.current.reachable && root.can-skip;
+                                    clicked => { root.skip(root.current.id); }
+                                }
 
-                                    IconButton {
-                                        glyph: Icons.next;
-                                        label: root.skip-interval > 0
-                                            ? "Forward " + root.skip-interval + " seconds"
-                                            : "Next track";
-                                        enabled: root.has-selection && root.current.reachable && root.can-skip;
-                                        clicked => { root.skip(root.current.id); }
+                                if root.skip-interval > 0: Rectangle {
+                                    property <bool> step-enabled: root.has-selection && root.current.reachable && root.can-skip;
+                                    accessible-role: button;
+                                    accessible-label: "Forward " + root.skip-interval + " seconds";
+                                    accessible-enabled: self.step-enabled;
+                                    accessible-action-default => {
+                                        if (self.step-enabled) {
+                                            root.skip(root.current.id);
+                                        }
+                                    }
+                                    height: 32px;
+                                    width: skip-step-row.preferred-width;
+                                    border-radius: self.height / 2;
+                                    background: !self.step-enabled
+                                        ? transparent
+                                        : (skip-step-touch.pressed
+                                            ? Theme.pressed
+                                            : (skip-step-touch.has-hover ? Theme.hover : transparent));
+                                    opacity: self.step-enabled ? 1.0 : 0.35;
+                                    animate background, opacity { duration: Theme.quick; easing: ease-out; }
+
+                                    skip-step-row := HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 4px;
+                                        padding-left: 9px;
+                                        padding-right: 8px;
+
+                                        Text {
+                                            accessible-role: none;
+                                            text: "+" + root.skip-interval + "s";
+                                            font-size: Theme.micro-size;
+                                            font-weight: 600;
+                                            color: skip-step-touch.has-hover ? Theme.text : Theme.dim;
+                                            vertical-alignment: center;
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+
+                                            Icon {
+                                                glyph: Icons.forward-step;
+                                                width: 14px;
+                                                height: 14px;
+                                                tint: skip-step-touch.has-hover ? Theme.text : Theme.dim;
+                                            }
+                                        }
                                     }
 
-                                    if root.skip-interval > 0: Text {
-                                        text: "+" + root.skip-interval;
-                                        font-size: Theme.micro-size;
-                                        font-weight: 600;
-                                        color: root.can-skip ? Theme.dim : Theme.faint;
-                                        vertical-alignment: center;
+                                    skip-step-touch := TouchArea {
+                                        enabled: parent.step-enabled;
+                                        mouse-cursor: self.enabled ? pointer : default;
+                                        clicked => { root.skip(root.current.id); }
                                     }
                                 }
                             }
@@ -6851,6 +7158,7 @@ export component AppWindow inherits Window {
                                     accessible-role: button;
                                     accessible-label: "Player: " + root.current.name;
                                     accessible-action-default => { players.show(); }
+                                    mouse-cursor: pointer;
                                     clicked => { players.show(); }
                                 }
 
@@ -6884,7 +7192,7 @@ export component AppWindow inherits Window {
                                         border-color: Theme.border-strong;
                                         drop-shadow-blur: 32px;
                                         drop-shadow-offset-y: 12px;
-                                        drop-shadow-color: Theme.dark ? #00000080 : #0f172a28;
+                                        drop-shadow-color: Theme.shadow-strong;
                                         clip: true;
 
                                         Rectangle {
@@ -6900,6 +7208,7 @@ export component AppWindow inherits Window {
 
                                             HorizontalLayout {
                                                 padding-left: Theme.gap;
+                                                spacing: Theme.tight;
 
                                                 VerticalLayout {
                                                     alignment: center;
@@ -6947,32 +7256,36 @@ export component AppWindow inherits Window {
                                                 height: root.picker-list-height;
                                                 accessible-item-count: root.devices.length;
 
-                                                for device[i] in root.devices: DeviceCard {
-                                                    device: device;
-                                                    accessible-item-index: i;
-                                                    cover: root.device-covers[i];
-                                                    selected: i == root.selected;
-                                                    picked => {
-                                                        root.selected = i;
-                                                        root.select(device.id);
-                                                        players.close();
+                                                for device[i] in root.devices: VerticalLayout {
+                                                    padding-bottom: 4px;
+
+                                                    DeviceCard {
+                                                        device: device;
+                                                        accessible-item-index: i;
+                                                        cover: root.device-covers[i];
+                                                        selected: i == root.selected;
+                                                        picked => {
+                                                            root.selected = i;
+                                                            root.select(device.id);
+                                                            players.close();
+                                                        }
+                                                        volume-changed(v) => { root.set-volume(device.id, v); }
+                                                        toggle-mute => { root.toggle-mute(device.id); }
+                                                        toggle-group => { root.toggle-group(device.id); }
+                                                        move-playback => {
+                                                            root.move-playback(device.id);
+                                                            players.close();
+                                                        }
+                                                        open-tools => {
+                                                            root.open-player-tools(device.id);
+                                                            players.close();
+                                                        }
+                                                        // The list stays open: the
+                                                        // row goes, and the rest of
+                                                        // it is what is left to
+                                                        // choose from.
+                                                        forget => { root.forget-player(device.id); }
                                                     }
-                                                    volume-changed(v) => { root.set-volume(device.id, v); }
-                                                    toggle-mute => { root.toggle-mute(device.id); }
-                                                    toggle-group => { root.toggle-group(device.id); }
-                                                    move-playback => {
-                                                        root.move-playback(device.id);
-                                                        players.close();
-                                                    }
-                                                    open-tools => {
-                                                        root.open-player-tools(device.id);
-                                                        players.close();
-                                                    }
-                                                    // The list stays open: the
-                                                    // row goes, and the rest of
-                                                    // it is what is left to
-                                                    // choose from.
-                                                    forget => { root.forget-player(device.id); }
                                                 }
                                             }
 
@@ -7025,7 +7338,7 @@ export component AppWindow inherits Window {
 
                         loudness := VerticalLayout {
                             alignment: center;
-                            width: 218px;
+                            width: 228px;
 
                             Level {
                                 value: root.current.volume;
@@ -7153,7 +7466,7 @@ export component AppWindow inherits Window {
             border-width: 1px;
             border-color: Theme.border-strong;
             drop-shadow-blur: 28px;
-            drop-shadow-color: Theme.dark ? #0000008c : #0f172a28;
+            drop-shadow-color: Theme.shadow-strong;
             clip: true;
 
             Rectangle {
@@ -7312,10 +7625,20 @@ export component AppWindow inherits Window {
             y: (parent.height - self.height) / 2;
             width: 400px;
             height: asked.preferred-height;
-            border-radius: Theme.radius;
-            background: Theme.surface;
+            border-radius: Theme.radius-panel;
+            background: Theme.popover;
             border-width: 1px;
-            border-color: Theme.border;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 32px;
+            drop-shadow-color: Theme.shadow-strong;
+            clip: true;
+
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Theme.rim;
+                opacity: 0.7;
+            }
             // Its own, so a press inside the card does not reach the
             // dismissing area behind it.
             TouchArea {}
@@ -7342,6 +7665,7 @@ export component AppWindow inherits Window {
                 }
 
                 HorizontalLayout {
+                    alignment: center;
                     spacing: Theme.gap;
                     padding-top: Theme.tight;
 
@@ -7377,12 +7701,20 @@ export component AppWindow inherits Window {
             y: (parent.height - self.height) / 2;
             width: 400px;
             height: notice.preferred-height;
-            border-radius: Theme.radius;
-            background: Theme.surface;
+            border-radius: Theme.radius-panel;
+            background: Theme.popover;
             border-width: 1px;
             border-color: Theme.border-strong;
             drop-shadow-blur: 32px;
-            drop-shadow-color: #000000a6;
+            drop-shadow-color: Theme.shadow-strong;
+            clip: true;
+
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Theme.rim;
+                opacity: 0.7;
+            }
 
             TouchArea { }
 
@@ -7452,12 +7784,20 @@ export component AppWindow inherits Window {
             y: (parent.height - self.height) / 2;
             width: 420px;
             height: firmware.preferred-height;
-            border-radius: Theme.radius;
-            background: Theme.surface;
+            border-radius: Theme.radius-panel;
+            background: Theme.popover;
             border-width: 1px;
             border-color: Theme.border-strong;
             drop-shadow-blur: 32px;
-            drop-shadow-color: #000000a6;
+            drop-shadow-color: Theme.shadow-strong;
+            clip: true;
+
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Theme.rim;
+                opacity: 0.7;
+            }
 
             TouchArea { }
 
@@ -7527,12 +7867,20 @@ export component AppWindow inherits Window {
             y: (parent.height - self.height) / 2;
             width: 380px;
             height: ask.preferred-height;
-            border-radius: Theme.radius;
-            background: Theme.surface;
+            border-radius: Theme.radius-panel;
+            background: Theme.popover;
             border-width: 1px;
             border-color: Theme.border-strong;
             drop-shadow-blur: 32px;
-            drop-shadow-color: #000000a6;
+            drop-shadow-color: Theme.shadow-strong;
+            clip: true;
+
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Theme.rim;
+                opacity: 0.7;
+            }
 
             // Swallows presses that would otherwise reach the scrim behind and
             // dismiss the question by accident.
@@ -7683,11 +8031,19 @@ export component AppWindow inherits Window {
         width: Math.min(line.preferred-width, parent.width - 2 * Theme.room);
         height: 38px;
         border-radius: self.height / 2;
-        background: Theme.surface;
+        background: Theme.popover;
         border-width: 1px;
         border-color: Theme.border-strong;
         drop-shadow-blur: 20px;
-        drop-shadow-color: #00000059;
+        drop-shadow-color: Theme.shadow;
+        clip: true;
+
+        Rectangle {
+            y: 0;
+            height: 1px;
+            background: Theme.rim;
+            opacity: 0.65;
+        }
 
         line := HorizontalLayout {
             alignment: center;

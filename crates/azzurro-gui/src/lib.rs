@@ -440,10 +440,29 @@ enum Command {
     QueueButton(usize),
     /// Back one screen.
     BrowseBack,
+    /// Jump directly to the Home screen (Ctrl+K), switching back to Browse.
+    GoHome,
     /// Open the Fixed Groups & Hardware Pairing pane.
     OpenZones,
+    /// Fixed group creation request settled; updates wizard busy/reset state.
+    ZoneCreateFinished {
+        master: DeviceId,
+        open_trim_after: bool,
+        ok: bool,
+    },
+    /// Automatic 20-second pink-noise stop timer fired for a fixed-group channel.
+    ZonePinkNoiseExpired {
+        master: DeviceId,
+        generation: u64,
+    },
     /// Open Custom Installation (bulk Room Names editor).
     OpenCustomInstall,
+    /// Settings file upload completed (success restores parent Settings trail).
+    UploadSettingFinished {
+        device: DeviceId,
+        page_id: Option<String>,
+        ok: bool,
+    },
     /// Clear all decoded & on-disk artwork caches and reload covers.
     ReloadArtwork,
     /// Open a setting row's `helpUrl` in the system browser.
@@ -506,8 +525,8 @@ enum Command {
     },
     /// Present a modal confirmation dialog on behalf of `device`.
     ShowDialog(DeviceId, Box<bluos::dialog::Dialog>),
-    /// Open the full Now Playing context menu (`/ui/nowPlayingCM`).
-    NowPlayingMenu,
+    /// Open the full Now Playing context menu (`/ui/nowPlayingCM`) anchored at `(y, right)`.
+    NowPlayingMenu(f32, f32),
     /// Remove only the autofilled tail of the play queue (`/Clear?nextlist=1`).
     ClearAutofill,
     /// Click the action button on the active browse `<modeIndicator>` / QBM banner.
@@ -818,8 +837,19 @@ struct Browsing {
     /// Ordered screen-level header actions published to `browse-screen-actions`
     /// (`styleSelector`, `Screen::menu_actions`, and overflow `SortMenu` items).
     screen_actions: Vec<(bluos::Action, bool)>,
-    /// Per-URI screen expiry deadlines populated when a screen carries `<expiry>`.
-    trail_expiry: BTreeMap<String, (Instant, bluos::screen::Expiry)>,
+    /// Per-(device, URI) screen expiry deadlines populated when a screen carries `<expiry>`.
+    trail_expiry: BTreeMap<(DeviceId, String), (Instant, bluos::screen::Expiry)>,
+    /// Test-sound device to stop after leaving `Pane::Zones` via `show()`.
+    pending_zone_sound_stop: Option<DeviceId>,
+    /// Generation counter for fixed-group pink-noise auto-stop timers.
+    zone_noise_gen: u64,
+    /// Destructive native setting write awaiting `<confirmAction>` dialog confirmation.
+    pending_setting_write: Option<(DeviceId, bluos::settings::Setting, String, Option<String>)>,
+    /// Pane to return to when dismissing the `Ctrl+/` Keyboard Shortcuts sheet.
+    shortcuts_from: Option<Box<Pane>>,
+    /// Devices for which credentials have already been submitted this session,
+    /// so a follow-up 401 surfaces an authentication-failed banner.
+    auth_submitted: std::collections::HashSet<DeviceId>,
 }
 
 /// Why the Browse pane is standing in for the selected player rather than
@@ -920,6 +950,7 @@ impl Pane {
             || match self {
                 Pane::Playlists(page) => page.device == id,
                 Pane::EditPreset(page) => page.device == id,
+                Pane::PlayerTools(page) => page.device == id,
                 Pane::UploadSetting(page) => page.device == id,
                 Pane::SduiForm(page) => page.device == id,
                 Pane::AuthPrompt(page) => page.device == id,
@@ -1057,6 +1088,7 @@ struct AuthPromptPage {
     device: DeviceId,
     username: String,
     password: String,
+    failed: bool,
 }
 
 struct SduiFormPage {
@@ -1070,6 +1102,8 @@ struct UploadSettingPage {
     page_id: Option<String>,
     setting: bluos::settings::Setting,
     path: String,
+    uploading: bool,
+    from: Option<Box<Pane>>,
 }
 
 /// A preset being edited or created.
@@ -1226,6 +1260,7 @@ enum Whence {
     Help,
     Browse,
     NowPlaying,
+    Shortcuts,
 }
 
 /// A form being filled in.
@@ -1373,6 +1408,11 @@ impl Browsing {
 
     /// Put `pane` up in place of whatever is, counting it in `panes`.
     fn show(&mut self, pane: Pane) {
+        if let Pane::Zones(ref old) = self.pane
+            && let Some(dev) = old.active_sound_device()
+        {
+            self.pending_zone_sound_stop = Some(dev);
+        }
         self.pane = pane;
         self.opened_over();
     }
@@ -1947,6 +1987,7 @@ struct Backend {
     /// second of repainting for nothing — measured at eleven frames a second
     /// with the app sitting idle.
     sent_queue: Arc<AtomicU64>,
+    sent_mode_indicator: Arc<AtomicU64>,
     /// Which covers that memo is still waiting for, because it cannot see them
     /// itself.
     ///
@@ -2725,6 +2766,9 @@ fn seat_settings(ui: &AppWindow, items: Vec<SettingItem>, rebuild: bool) -> bool
                     && (was.control != "list" || was.option_index == item.option_index)
                     && (was.control != "range"
                         || was.number.to_bits() == item.number.to_bits())
+                    && (was.control != "dual-range"
+                        || (was.number.to_bits() == item.number.to_bits()
+                            && was.number_max.to_bits() == item.number_max.to_bits()))
             })
         });
     if in_place {
@@ -3283,28 +3327,53 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
         PlayerToolAction::MovePlaybackHere(target) => {
             let _ = backend.commands.send(Command::MovePlayback(target));
         }
-        PlayerToolAction::SelectAudioPreset { url, option_names } => {
+        PlayerToolAction::SelectAudioPreset {
+            url,
+            field_name,
+            option_names,
+        } => {
             let Some(Edit::Choose(idx)) = edit else {
                 return;
             };
             let Some(name) = option_names.get(idx).cloned() else {
                 return;
             };
-            {
+            let prev = {
                 let mut browsing = backend.browsing.lock().unwrap();
                 if let Pane::PlayerTools(page) = &mut browsing.pane
                     && let Some(preset) = page.audio_preset.as_mut()
                 {
-                    preset.current = Some(name.clone());
+                    preset.current.replace(name.clone())
+                } else {
+                    None
                 }
-            }
+            };
             if let Some(client) = backend.with_entry(device, |e| e.client.clone()) {
                 let backend = backend.clone();
                 let mut ticket = backend.write_lane(device).enter();
                 tokio::spawn(async move {
                     ticket.wait().await;
-                    if let Err(e) = client.set_audio_preset(&url, &name).await {
+                    if let Err(e) = client
+                        .set_audio_preset_field(&url, &field_name, &name)
+                        .await
+                    {
                         say(&backend.ui, format!("Could not switch audio preset: {e}"));
+                        let restored = {
+                            let mut browsing = backend.browsing.lock().unwrap();
+                            if let Pane::PlayerTools(page) = &mut browsing.pane
+                                && page.device == device
+                                && let Some(preset) = page.audio_preset.as_mut()
+                            {
+                                preset.current = prev;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if restored {
+                            backend.owe_settings_redraw();
+                            backend.publish_player_tools();
+                        }
                     }
                 });
             }
@@ -3326,10 +3395,18 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
                             let _ = read_sync(&backend, device, &client).await;
                             if matches!(backend.browsing.lock().unwrap().pane, Pane::PlayerTools(_))
                             {
+                                backend.owe_settings_redraw();
                                 backend.publish_player_tools();
                             }
                         }
-                        Err(e) => say(&backend.ui, format!("Could not switch input: {e}")),
+                        Err(e) => {
+                            say(&backend.ui, format!("Could not switch input: {e}"));
+                            if matches!(backend.browsing.lock().unwrap().pane, Pane::PlayerTools(_))
+                            {
+                                backend.owe_settings_redraw();
+                                backend.publish_player_tools();
+                            }
+                        }
                     }
                 });
             }
@@ -3340,6 +3417,7 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
                 if let Pane::PlayerTools(page) = &mut browsing.pane {
                     page.step = PlayerToolsStep::Bluetooth;
                     page.loading_bt = true;
+                    page.bt_error = None;
                 }
             }
             backend.publish_player_tools();
@@ -3361,6 +3439,7 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
                 let mut browsing = backend.browsing.lock().unwrap();
                 if let Pane::PlayerTools(page) = &mut browsing.pane {
                     page.loading_bt = true;
+                    page.bt_error = None;
                 }
             }
             backend.publish_player_tools();
@@ -3375,6 +3454,13 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
             }
         }
         PlayerToolAction::BluetoothConnect(bt_id) => {
+            {
+                let mut browsing = backend.browsing.lock().unwrap();
+                if let Pane::PlayerTools(page) = &mut browsing.pane {
+                    page.bt_busy = true;
+                }
+            }
+            backend.publish_player_tools();
             if let Some(client) = backend.with_entry(device, |e| e.client.clone()) {
                 let backend = backend.clone();
                 let mut ticket = backend.write_lane(device).enter();
@@ -3384,6 +3470,9 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
                         .bluetooth_connect(&bt_id)
                         .await
                         .map_err(|e| e.to_string());
+                    if bt.is_ok() {
+                        let _ = read_sync(&backend, device, &client).await;
+                    }
                     let _ = backend
                         .commands
                         .send(Command::PlayerToolsBtLoaded { device, bt });
@@ -3391,6 +3480,13 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
             }
         }
         PlayerToolAction::BluetoothDisconnect => {
+            {
+                let mut browsing = backend.browsing.lock().unwrap();
+                if let Pane::PlayerTools(page) = &mut browsing.pane {
+                    page.bt_busy = true;
+                }
+            }
+            backend.publish_player_tools();
             if let Some(client) = backend.with_entry(device, |e| e.client.clone()) {
                 let backend = backend.clone();
                 let mut ticket = backend.write_lane(device).enter();
@@ -3400,6 +3496,9 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
                         .bluetooth_disconnect()
                         .await
                         .map_err(|e| e.to_string());
+                    if bt.is_ok() {
+                        let _ = read_sync(&backend, device, &client).await;
+                    }
                     let _ = backend
                         .commands
                         .send(Command::PlayerToolsBtLoaded { device, bt });
@@ -3407,6 +3506,13 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
             }
         }
         PlayerToolAction::BluetoothUnpair(bt_id) => {
+            {
+                let mut browsing = backend.browsing.lock().unwrap();
+                if let Pane::PlayerTools(page) = &mut browsing.pane {
+                    page.bt_busy = true;
+                }
+            }
+            backend.publish_player_tools();
             if let Some(client) = backend.with_entry(device, |e| e.client.clone()) {
                 let backend = backend.clone();
                 let mut ticket = backend.write_lane(device).enter();
@@ -3416,6 +3522,9 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
                         .bluetooth_unpair(&bt_id)
                         .await
                         .map_err(|e| e.to_string());
+                    if bt.is_ok() {
+                        let _ = read_sync(&backend, device, &client).await;
+                    }
                     let _ = backend
                         .commands
                         .send(Command::PlayerToolsBtLoaded { device, bt });
@@ -3432,8 +3541,10 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
             backend.publish_player_tools();
         }
         PlayerToolAction::SetSetupName => {
-            let Some(Edit::Text(text)) = edit else {
-                return;
+            let (text, submit) = match edit {
+                Some(Edit::Text(text)) => (text, false),
+                Some(Edit::Submit(text)) => (text, true),
+                _ => return,
             };
             let flip = {
                 let mut browsing = backend.browsing.lock().unwrap();
@@ -3446,6 +3557,21 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
             };
             if flip {
                 backend.publish_player_tools();
+            }
+            if submit {
+                let finish_idx = {
+                    let browsing = backend.browsing.lock().unwrap();
+                    if let Pane::PlayerTools(page) = &browsing.pane {
+                        page.actions
+                            .iter()
+                            .position(|a| matches!(a, PlayerToolAction::FinishSetup))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(idx) = finish_idx {
+                    handle_player_tools_action(backend, idx, None);
+                }
             }
         }
         PlayerToolAction::FinishSetup => {
@@ -3474,14 +3600,31 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
                     }
                     say(&backend.ui, format!("{name} is ready"));
                     let _ = read_sync(&backend, device, &client).await;
-                    backend.browsing.lock().unwrap().show(Pane::Browse);
-                    backend.publish_pane();
+                    let still_there = {
+                        let mut browsing = backend.browsing.lock().unwrap();
+                        if matches!(&browsing.pane, Pane::PlayerTools(p) if p.device == device) {
+                            browsing.show(Pane::Browse);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if still_there {
+                        backend.publish_pane();
+                    }
                 });
             }
         }
         PlayerToolAction::CheckUpgrade(id) => {
             let _ = backend.commands.send(Command::Select(id));
-            let _ = backend.commands.send(Command::OpenHelp);
+            if let Some(idx) = HELP_ENTRIES
+                .iter()
+                .position(|(_, k, _, _)| matches!(k, HelpKind::Upgrade))
+            {
+                let _ = backend.commands.send(Command::HelpAction(idx));
+            } else {
+                let _ = backend.commands.send(Command::OpenHelp);
+            }
         }
         PlayerToolAction::OpenFixedGroup(master_id) => {
             let players = backend.player_snapshots();
@@ -3489,15 +3632,18 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
                 .into_iter()
                 .find(|g| g.master_id == master_id)
             {
+                let has_slaves = fg.members.iter().any(|m| !m.is_master);
                 spawn_fetch_zone_trims(backend, &fg);
                 let mut zp = zones::ZonesPage::new();
                 zp.editing = Some(fg);
+                zp.loading_trims = has_slaves;
                 zp.step = zones::ZonesStep::EditFixedGroup;
-                backend
-                    .browsing
-                    .lock()
-                    .unwrap()
-                    .show(Pane::Zones(Box::new(zp)));
+                {
+                    let mut browsing = backend.browsing.lock().unwrap();
+                    let prev = std::mem::take(&mut browsing.pane);
+                    zp.from = Some(Box::new(prev));
+                    browsing.show(Pane::Zones(Box::new(zp)));
+                }
                 backend.publish_pane();
             }
         }
@@ -3505,11 +3651,12 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
             let mut zp = zones::ZonesPage::new();
             zp.pairing_sub = Some(sub_id);
             zp.step = zones::ZonesStep::PairSubwoofer;
-            backend
-                .browsing
-                .lock()
-                .unwrap()
-                .show(Pane::Zones(Box::new(zp)));
+            {
+                let mut browsing = backend.browsing.lock().unwrap();
+                let prev = std::mem::take(&mut browsing.pane);
+                zp.from = Some(Box::new(prev));
+                browsing.show(Pane::Zones(Box::new(zp)));
+            }
             backend.publish_pane();
         }
         PlayerToolAction::OpenPairSecondary(primary_id) => {
@@ -3527,11 +3674,12 @@ fn handle_player_tools_action(backend: &Backend, index: usize, edit: Option<Edit
                 selected_index: None,
             });
             zp.step = zones::ZonesStep::PairSecondary;
-            backend
-                .browsing
-                .lock()
-                .unwrap()
-                .show(Pane::Zones(Box::new(zp)));
+            {
+                let mut browsing = backend.browsing.lock().unwrap();
+                let prev = std::mem::take(&mut browsing.pane);
+                zp.from = Some(Box::new(prev));
+                browsing.show(Pane::Zones(Box::new(zp)));
+            }
             backend.publish_pane();
             if let Some(client) = backend.with_entry(primary_id, |e| e.client.clone()) {
                 let backend = backend.clone();
@@ -3667,7 +3815,7 @@ fn handle_app_pref(backend: &Backend, index: usize, edit: Option<Edit>) {
             let _ = backend.commands.send(Command::ReloadArtwork);
         }
         APP_PREF_DSD_DIR => {
-            if let Some(Edit::Text(path)) = edit {
+            if let Some(Edit::Text(path) | Edit::Submit(path)) = edit {
                 let trimmed = path.trim();
                 let next = (!trimmed.is_empty()).then(|| trimmed.to_owned());
                 {
@@ -3710,10 +3858,13 @@ fn handle_custom_install_action(backend: &Backend, index: usize, edit: Option<Ed
                     };
                 }
             }
+            // Force a full row rebuild so Slint LineEdit text fields bind to
+            // the newly sorted player names instead of keeping stale text.
+            backend.owe_settings_redraw();
             backend.publish_custom_install();
         }
         custom_install::CustomInstallAction::Rename(id) => {
-            let Some(Edit::Text(name)) = edit else {
+            let Some(Edit::Text(name) | Edit::Submit(name)) = edit else {
                 return;
             };
             let name = name.trim().to_owned();
@@ -3729,15 +3880,21 @@ fn handle_custom_install_action(backend: &Backend, index: usize, edit: Option<Ed
                         Ok(()) => {
                             let _ = read_sync(&backend, id, &client).await;
                             say(&backend.ui, format!("Renamed player to {name}"));
+                            backend.owe_settings_redraw();
                             backend.publish_custom_install();
                         }
-                        Err(e) => say(&backend.ui, format!("Could not rename player: {e}")),
+                        Err(e) => {
+                            say(&backend.ui, format!("Could not rename player: {e}"));
+                            backend.owe_settings_redraw();
+                            backend.publish_custom_install();
+                        }
                     }
                 });
             }
         }
         custom_install::CustomInstallAction::Refresh => {
             tokio::spawn(refresh_all_syncs(backend.clone()));
+            backend.owe_settings_redraw();
             backend.publish_custom_install();
         }
     }
@@ -3759,16 +3916,30 @@ fn handle_upload_setting_action(backend: &Backend, index: usize, edit: Option<Ed
                 backend.publish_upload_setting();
             }
         }
-        (1, None) => {
-            let target = {
-                let browsing = backend.browsing.lock().unwrap();
-                let Pane::UploadSetting(page) = &browsing.pane else {
+        (0, Some(Edit::Submit(path))) => {
+            {
+                let mut browsing = backend.browsing.lock().unwrap();
+                let Pane::UploadSetting(page) = &mut browsing.pane else {
                     return;
                 };
+                page.path = path;
+            }
+            handle_upload_setting_action(backend, 1, None);
+        }
+        (1, None) => {
+            let target = {
+                let mut browsing = backend.browsing.lock().unwrap();
+                let Pane::UploadSetting(page) = &mut browsing.pane else {
+                    return;
+                };
+                if page.uploading {
+                    return;
+                }
                 let trimmed = page.path.trim();
                 if trimmed.is_empty() {
                     return;
                 }
+                page.uploading = true;
                 (
                     page.device,
                     page.page_id.clone(),
@@ -3779,15 +3950,27 @@ fn handle_upload_setting_action(backend: &Backend, index: usize, edit: Option<Ed
             let (id, page_id, setting, path) = target;
             let Some(url) = setting.url.as_deref().map(str::to_owned) else {
                 say(&backend.ui, "Setting has no upload URL");
+                let _ = backend.commands.send(Command::UploadSettingFinished {
+                    device: id,
+                    page_id,
+                    ok: false,
+                });
                 return;
             };
             let Some(client) = backend.with_entry(id, |e| e.client.clone()) else {
+                let _ = backend.commands.send(Command::UploadSettingFinished {
+                    device: id,
+                    page_id,
+                    ok: false,
+                });
                 return;
             };
+            backend.publish_upload_setting();
             let label = setting.label().to_owned();
             let backend = backend.clone();
             let mut ticket = backend.write_lane(id).enter();
             tokio::spawn(async move {
+                const MAX_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
                 ticket.wait().await;
                 let filename = path
                     .file_name()
@@ -3795,34 +3978,72 @@ fn handle_upload_setting_action(backend: &Backend, index: usize, edit: Option<Ed
                     .unwrap_or("upload.bin")
                     .to_owned();
                 let read_path = path.clone();
-                let bytes =
-                    match tokio::task::spawn_blocking(move || std::fs::read(&read_path)).await {
-                        Ok(Ok(b)) => b,
-                        Ok(Err(e)) => {
-                            say(
-                                &backend.ui,
-                                format!("Could not read {}: {e}", path.display()),
-                            );
-                            return;
-                        }
-                        Err(e) => {
-                            say(&backend.ui, format!("Could not read file: {e}"));
-                            return;
-                        }
-                    };
+                let bytes = match tokio::task::spawn_blocking(move || {
+                    let meta = std::fs::metadata(&read_path)?;
+                    if meta.len() > MAX_UPLOAD_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "file exceeds 32 MiB upload limit",
+                        ));
+                    }
+                    std::fs::read(&read_path)
+                })
+                .await
+                {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(e)) => {
+                        say(
+                            &backend.ui,
+                            format!("Could not read {}: {e}", path.display()),
+                        );
+                        let _ = backend.commands.send(Command::UploadSettingFinished {
+                            device: id,
+                            page_id,
+                            ok: false,
+                        });
+                        return;
+                    }
+                    Err(e) => {
+                        say(&backend.ui, format!("Could not read file: {e}"));
+                        let _ = backend.commands.send(Command::UploadSettingFinished {
+                            device: id,
+                            page_id,
+                            ok: false,
+                        });
+                        return;
+                    }
+                };
                 match client.upload_setting(&url, &filename, &bytes).await {
                     Ok(_) => {
                         say(&backend.ui, format!("{label} complete"));
-                        let _ = backend.commands.send(Command::OpenSettings(
-                            page_id.clone(),
-                            Step::Reload(id, page_id),
-                        ));
+                        let _ = backend.commands.send(Command::UploadSettingFinished {
+                            device: id,
+                            page_id,
+                            ok: true,
+                        });
                     }
-                    Err(e) => say(&backend.ui, format!("{label} failed: {e}")),
+                    Err(e) => {
+                        say(&backend.ui, format!("{label} failed: {e}"));
+                        let _ = backend.commands.send(Command::UploadSettingFinished {
+                            device: id,
+                            page_id,
+                            ok: false,
+                        });
+                    }
                 }
             });
         }
         _ => {}
+    }
+}
+
+fn stop_zone_test_sound(backend: &Backend, dev: DeviceId) {
+    if let Some(client) = backend.with_entry(dev, |e| e.client.clone()) {
+        let mut ticket = backend.write_lane(dev).enter();
+        tokio::spawn(async move {
+            ticket.wait().await;
+            let _ = client.play_test_sound(false, 20, false, None).await;
+        });
     }
 }
 
@@ -3892,12 +4113,14 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
             let Some(fg) = groups.into_iter().find(|g| g.master_id == master_id) else {
                 return;
             };
+            let has_slaves = fg.members.iter().any(|m| !m.is_master);
             spawn_fetch_zone_trims(backend, &fg);
             {
                 let mut browsing = backend.browsing.lock().unwrap();
                 if let Pane::Zones(page) = &mut browsing.pane {
                     page.editing = Some(fg);
                     page.trims.clear();
+                    page.loading_trims = has_slaves;
                     page.test_channels.clear();
                     page.confirming_remove = false;
                     page.step = ZonesStep::EditFixedGroup;
@@ -3990,12 +4213,14 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                             .filter(|sel| page.selected.contains(sel))
                             .or_else(|| page.selected.first().copied())
                     };
-                    if page.name.trim().is_empty()
+                    if (page.name.trim().is_empty()
+                        || (!page.name_edited && page.selected != page.last_selection_for_name))
                         && let Some(m) = page.master
                         && let Some(p) = players.iter().find(|p| p.id == m)
                     {
                         page.name = p.name.clone();
                     }
+                    page.last_selection_for_name = page.selected.clone();
                     page.step = ZonesStep::NameZone;
                 }
                 ok
@@ -4006,8 +4231,10 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
         }
 
         ZoneAction::SetName => {
-            let Some(Edit::Text(text)) = edit else {
-                return;
+            let (text, submit) = match edit {
+                Some(Edit::Text(text)) => (text, false),
+                Some(Edit::Submit(text)) => (text, true),
+                _ => return,
             };
             let flip = {
                 let mut browsing = backend.browsing.lock().unwrap();
@@ -4016,10 +4243,26 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                 };
                 let was_empty = page.name.trim().is_empty();
                 page.name = text;
+                page.name_edited = true;
                 was_empty != page.name.trim().is_empty()
             };
             if flip {
                 backend.publish_zones();
+            }
+            if submit {
+                let next_idx = {
+                    let browsing = backend.browsing.lock().unwrap();
+                    if let Pane::Zones(page) = &browsing.pane {
+                        page.actions
+                            .iter()
+                            .position(|a| matches!(a, ZoneAction::NameNext))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(idx) = next_idx {
+                    handle_zones_action(backend, idx, None);
+                }
             }
         }
 
@@ -4029,6 +4272,9 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                 let Pane::Zones(page) = &mut browsing.pane else {
                     return;
                 };
+                if page.creating {
+                    return;
+                }
                 let name = page.name.trim().to_owned();
                 if name.is_empty() {
                     return;
@@ -4045,7 +4291,7 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                             .copied()
                             .filter(|id| *id != master)
                             .collect();
-                        page.reset_wizard();
+                        page.creating = true;
                         Some((master, FixedGroupSpec::MultiPlayer { name, slaves }))
                     }
                     FixedGroupKind::Stereo => {
@@ -4076,7 +4322,9 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                 if let Some(m) = stereo_master
                     && let Some(client) = backend.with_entry(m, |e| e.client.clone())
                 {
+                    let mut ticket = backend.write_lane(m).enter();
                     tokio::spawn(async move {
+                        ticket.wait().await;
                         let _ = client.stop().await;
                         let _ = client.play_test_sound(true, 20, false, None).await;
                     });
@@ -4097,7 +4345,9 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
             if let Some(m) = master
                 && let Some(client) = backend.with_entry(m, |e| e.client.clone())
             {
+                let mut ticket = backend.write_lane(m).enter();
                 tokio::spawn(async move {
+                    ticket.wait().await;
                     let _ = client.stop().await;
                     let _ = client.play_test_sound(true, 20, false, None).await;
                 });
@@ -4110,6 +4360,9 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                 let Pane::Zones(page) = &mut browsing.pane else {
                     return;
                 };
+                if page.creating {
+                    return;
+                }
                 let Some(master) = page.master else {
                     return;
                 };
@@ -4117,7 +4370,7 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                     return;
                 };
                 let name = page.name.trim().to_owned();
-                page.reset_wizard();
+                page.creating = true;
                 (
                     master,
                     FixedGroupSpec::StereoPair {
@@ -4129,7 +4382,9 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
             };
             backend.publish_zones();
             if let Some(client) = backend.with_entry(work.0, |e| e.client.clone()) {
+                let mut ticket = backend.write_lane(work.0).enter();
                 tokio::spawn(async move {
+                    ticket.wait().await;
                     let _ = client.stop().await;
                     let _ = client.play_test_sound(false, 20, false, None).await;
                 });
@@ -4158,10 +4413,12 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                 if rears.len() == 1 {
                     page.channels.insert(rears[0], ChannelMode::Side);
                     page.rear_probe = None;
+                    page.playing_rear_noise = false;
                     page.step = ZonesStep::SurroundDistances;
                     None
                 } else if let Some(&first_rear) = rears.first() {
                     page.rear_probe = Some(first_rear);
+                    page.playing_rear_noise = true;
                     page.step = ZonesStep::SurroundRearOrigin;
                     Some(first_rear)
                 } else {
@@ -4171,7 +4428,9 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
             if let Some(probe_id) = probe
                 && let Some(client) = backend.with_entry(probe_id, |e| e.client.clone())
             {
+                let mut ticket = backend.write_lane(probe_id).enter();
                 tokio::spawn(async move {
+                    ticket.wait().await;
                     let _ = client.stop().await;
                     let _ = client.play_test_sound(true, 20, true, None).await;
                 });
@@ -4181,8 +4440,9 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
 
         ZoneAction::ReplayRearSound => {
             let probe = {
-                let browsing = backend.browsing.lock().unwrap();
-                if let Pane::Zones(page) = &browsing.pane {
+                let mut browsing = backend.browsing.lock().unwrap();
+                if let Pane::Zones(page) = &mut browsing.pane {
+                    page.playing_rear_noise = true;
                     page.rear_probe
                 } else {
                     None
@@ -4191,11 +4451,14 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
             if let Some(id) = probe
                 && let Some(client) = backend.with_entry(id, |e| e.client.clone())
             {
+                let mut ticket = backend.write_lane(id).enter();
                 tokio::spawn(async move {
+                    ticket.wait().await;
                     let _ = client.stop().await;
                     let _ = client.play_test_sound(true, 20, true, None).await;
                 });
             }
+            backend.publish_zones();
         }
 
         ZoneAction::PickRearChannel(probe_channel) => {
@@ -4216,15 +4479,12 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                         page.channels.insert(id, other_channel);
                     }
                 }
+                page.playing_rear_noise = false;
                 page.step = ZonesStep::SurroundDistances;
                 Some(probe_id)
             };
-            if let Some(id) = probe
-                && let Some(client) = backend.with_entry(id, |e| e.client.clone())
-            {
-                tokio::spawn(async move {
-                    let _ = client.play_test_sound(false, 20, true, None).await;
-                });
+            if let Some(id) = probe {
+                stop_zone_test_sound(backend, id);
             }
             backend.publish_zones();
         }
@@ -4251,6 +4511,9 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                 let Pane::Zones(page) = &mut browsing.pane else {
                     return;
                 };
+                if page.creating {
+                    return;
+                }
                 let Some(master) = page.master else {
                     return;
                 };
@@ -4267,7 +4530,7 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                         distance: page.distances.get(&id).copied().unwrap_or(1.6),
                     })
                     .collect();
-                page.reset_wizard();
+                page.creating = true;
                 (
                     master,
                     FixedGroupSpec::Surround {
@@ -4312,11 +4575,17 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                     fg.master_volume = level;
                 }
             }
+            backend.publish_zones();
             if let Some(client) = backend.with_entry(master_id, |e| e.client.clone()) {
+                let backend = backend.clone();
                 let mut ticket = backend.write_lane(master_id).enter();
                 tokio::spawn(async move {
                     ticket.wait().await;
-                    let _ = client.set_volume_with_slaves(level, false).await;
+                    if let Err(e) = client.set_volume_with_slaves(level, false).await {
+                        say(&backend.ui, format!("Could not set master level: {e}"));
+                        backend.owe_settings_redraw();
+                        backend.publish_zones();
+                    }
                 });
             }
         }
@@ -4333,16 +4602,21 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                 let Pane::Zones(page) = &mut browsing.pane else {
                     return;
                 };
-                if let Some(sv) = page.trims.get_mut(&slave_id) {
+                let (clamped, prev) = if let Some(sv) = page.trims.get_mut(&slave_id) {
+                    let prev = sv.db;
                     sv.db = db.clamp(sv.min, sv.max);
-                }
+                    (sv.db, prev)
+                } else {
+                    (db, db)
+                };
                 page.editing
                     .as_ref()
-                    .map(|fg| (fg.master_id, fg.zone_controller))
+                    .map(|fg| (fg.master_id, fg.zone_controller, clamped, prev))
             };
-            let Some((master_id, zone_controller)) = target else {
+            let Some((master_id, zone_controller, clamped, prev)) = target else {
                 return;
             };
+            backend.publish_zones();
             let client_and_arg = if zone_controller {
                 backend
                     .with_entry(master_id, |e| e.client.clone())
@@ -4353,19 +4627,42 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                     .map(|c| (slave_id, c, None))
             };
             if let Some((lane_id, client, arg)) = client_and_arg {
+                let backend = backend.clone();
                 let mut ticket = backend.write_lane(lane_id).enter();
                 tokio::spawn(async move {
                     ticket.wait().await;
-                    if let Err(e) = client.set_slave_volume(arg, db).await {
-                        tracing::warn!(%slave_id, "slave volume trim failed: {e}");
+                    match client.set_slave_volume(arg, clamped).await {
+                        Ok(sv) => {
+                            let mut browsing = backend.browsing.lock().unwrap();
+                            if let Pane::Zones(page) = &mut browsing.pane {
+                                page.trims.insert(slave_id, sv);
+                            }
+                            drop(browsing);
+                            backend.publish_zones();
+                        }
+                        Err(e) => {
+                            say(&backend.ui, format!("Could not adjust channel trim: {e}"));
+                            {
+                                let mut browsing = backend.browsing.lock().unwrap();
+                                if let Pane::Zones(page) = &mut browsing.pane
+                                    && let Some(sv) = page.trims.get_mut(&slave_id)
+                                {
+                                    sv.db = prev;
+                                }
+                            }
+                            backend.owe_settings_redraw();
+                            backend.publish_zones();
+                        }
                     }
                 });
             }
         }
 
         ZoneAction::TogglePinkNoise(member_id, _channel) => {
-            let (master_id, active_channels) = {
+            let (master_id, active_channels, generation) = {
                 let mut browsing = backend.browsing.lock().unwrap();
+                browsing.zone_noise_gen = browsing.zone_noise_gen.wrapping_add(1);
+                let generation = browsing.zone_noise_gen;
                 let Pane::Zones(page) = &mut browsing.pane else {
                     return;
                 };
@@ -4381,15 +4678,34 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
                     .filter(|m| page.test_channels.contains(&m.id))
                     .filter_map(|m| m.channel_mode.clone())
                     .collect();
-                (fg.master_id, channels)
+                (fg.master_id, channels, generation)
             };
             backend.publish_zones();
             if let Some(client) = backend.with_entry(master_id, |e| e.client.clone()) {
+                let backend = backend.clone();
+                let mut ticket = backend.write_lane(master_id).enter();
                 tokio::spawn(async move {
+                    ticket.wait().await;
                     let _ = client.play_test_sound(false, 20, false, None).await;
                     if !active_channels.is_empty() {
                         let joined = active_channels.join(",");
-                        let _ = client.play_test_sound(true, 20, true, Some(&joined)).await;
+                        if let Err(e) = client.play_test_sound(true, 20, true, Some(&joined)).await
+                        {
+                            say(&backend.ui, format!("Could not play test noise: {e}"));
+                            let _ = backend.commands.send(Command::ZonePinkNoiseExpired {
+                                master: master_id,
+                                generation,
+                            });
+                            return;
+                        }
+                        let timer_backend = backend.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(20)).await;
+                            let _ = timer_backend.commands.send(Command::ZonePinkNoiseExpired {
+                                master: master_id,
+                                generation,
+                            });
+                        });
                     }
                 });
             }
@@ -4552,6 +4868,29 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
             }
         }
 
+        ZoneAction::RefreshUnpaired(primary_id) => {
+            {
+                let mut browsing = backend.browsing.lock().unwrap();
+                if let Pane::Zones(page) = &mut browsing.pane
+                    && let Some(sec) = page.secondary.as_mut()
+                {
+                    sec.loading = true;
+                    sec.selected_index = None;
+                }
+            }
+            backend.publish_zones();
+            if let Some(client) = backend.with_entry(primary_id, |e| e.client.clone()) {
+                let backend = backend.clone();
+                tokio::spawn(async move {
+                    let slaves = client.unpaired_slaves().await.map_err(|e| e.to_string());
+                    let _ = backend.commands.send(Command::ZonesUnpairedLoaded {
+                        primary: primary_id,
+                        slaves,
+                    });
+                });
+            }
+        }
+
         ZoneAction::SelectUnpairedSlave(idx) => {
             {
                 let mut browsing = backend.browsing.lock().unwrap();
@@ -4603,23 +4942,28 @@ fn handle_zones_action(backend: &Backend, index: usize, edit: Option<Edit>) {
         }
 
         ZoneAction::FinishEditing => {
-            let sound_dev = {
+            let (sound_dev, restored) = {
                 let mut browsing = backend.browsing.lock().unwrap();
                 let Pane::Zones(page) = &mut browsing.pane else {
                     return;
                 };
                 let dev = page.active_sound_device();
-                page.reset_wizard();
-                dev
+                if let Some(prev) = page.from.take() {
+                    browsing.show(*prev);
+                    (dev, true)
+                } else {
+                    page.reset_wizard();
+                    (dev, false)
+                }
             };
-            if let Some(dev) = sound_dev
-                && let Some(client) = backend.with_entry(dev, |e| e.client.clone())
-            {
-                tokio::spawn(async move {
-                    let _ = client.play_test_sound(false, 20, false, None).await;
-                });
+            if let Some(dev) = sound_dev {
+                stop_zone_test_sound(backend, dev);
             }
-            backend.publish_zones();
+            if restored {
+                backend.publish_pane();
+            } else {
+                backend.publish_zones();
+            }
         }
     }
 }
@@ -4632,6 +4976,11 @@ fn spawn_create_fixed_group(
 ) {
     let Some(client) = backend.with_entry(master, |e| e.client.clone()) else {
         say(&backend.ui, "Selected master player is no longer available");
+        let _ = backend.commands.send(Command::ZoneCreateFinished {
+            master,
+            open_trim_after,
+            ok: false,
+        });
         return;
     };
     let label = match &spec {
@@ -4648,25 +4997,20 @@ fn spawn_create_fixed_group(
                 say(&backend.ui, format!("Created {label}"));
                 refresh_all_syncs(backend.clone()).await;
                 let _ = backend.commands.send(Command::Select(master));
-                if open_trim_after {
-                    let players = backend.player_snapshots();
-                    if let Some(fg) = zones::collect_fixed_groups(&players)
-                        .into_iter()
-                        .find(|g| g.master_id == master)
-                    {
-                        spawn_fetch_zone_trims(&backend, &fg);
-                        {
-                            let mut browsing = backend.browsing.lock().unwrap();
-                            if let Pane::Zones(page) = &mut browsing.pane {
-                                page.editing = Some(fg);
-                                page.step = zones::ZonesStep::EditFixedGroup;
-                            }
-                        }
-                        backend.publish_zones();
-                    }
-                }
+                let _ = backend.commands.send(Command::ZoneCreateFinished {
+                    master,
+                    open_trim_after,
+                    ok: true,
+                });
             }
-            Err(e) => say(&backend.ui, format!("Could not create fixed group: {e}")),
+            Err(e) => {
+                say(&backend.ui, format!("Could not create fixed group: {e}"));
+                let _ = backend.commands.send(Command::ZoneCreateFinished {
+                    master,
+                    open_trim_after,
+                    ok: false,
+                });
+            }
         }
     });
 }
@@ -5381,6 +5725,7 @@ fn browse_fingerprint(
     title: &str,
     can_go_back: bool,
     search: Option<&String>,
+    screen_actions: &[(i32, String, Option<Glyph>)],
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -5388,6 +5733,7 @@ fn browse_fingerprint(
     can_go_back.hash(&mut hash);
     search.hash(&mut hash);
     recent.hash(&mut hash);
+    screen_actions.hash(&mut hash);
     empty.map(|(a, b, g)| (a, b, *g)).hash(&mut hash);
     for row in selector {
         browse_row_fingerprint(row, &mut hash);
@@ -5578,6 +5924,16 @@ fn glyph_image(icons: &Icons<'_>, glyph: Glyph) -> slint::Image {
         Glyph::Local => icons.get_local(),
         Glyph::Place => icons.get_place(),
         Glyph::Rescan => icons.get_rescan(),
+        Glyph::Grouped => icons.get_grouped(),
+        Glyph::Group => icons.get_group(),
+        Glyph::Ungroup => icons.get_ungroup(),
+        Glyph::Sounding => icons.get_sounding(),
+        Glyph::Keyboard => icons.get_keyboard(),
+        Glyph::Upload => icons.get_upload(),
+        Glyph::Swap => icons.get_swap(),
+        Glyph::Grid => icons.get_grid(),
+        Glyph::List => icons.get_list(),
+        Glyph::Check => icons.get_check(),
     }
 }
 
@@ -5714,23 +6070,22 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
 
     wire(&ui, commands);
     let ran = ui.run();
-    // Save final window size & queue visibility before flushing small files.
+    // Read final window size & queue visibility before shutting down the
+    // background runtime so no async prefs write races with shutdown save.
     let size = ui.window().size();
     let scale = ui.window().scale_factor().max(0.5);
     let logical_w = (size.width as f32 / scale).round() as u32;
     let logical_h = (size.height as f32 / scale).round() as u32;
+    let queue_shown = ui.get_queue_shown();
+    drop(ui);
+    runtime.shutdown_timeout(Duration::from_millis(500));
     if (640..=7680).contains(&logical_w) && (480..=4320).contains(&logical_h) {
         let mut p = prefs::load();
         p.window_width = Some(logical_w);
         p.window_height = Some(logical_h);
-        p.queue_shown = Some(ui.get_queue_shown());
+        p.queue_shown = Some(queue_shown);
         prefs::save(&p);
     }
-    // After the window and before the runtime, which is dropped with this
-    // frame: the small files are written off the loop, so a change made in the
-    // last moments of a run can still be waiting its turn — and a station name
-    // typed but never committed is waiting on purpose. This is the last place
-    // any of it can reach the disk.
     settle_files();
     ran?;
     Ok(())
@@ -5816,6 +6171,11 @@ fn wire(ui: &AppWindow, commands: mpsc::UnboundedSender<Command>) {
     let tx = commands.clone();
     ui.on_browse_home(move || {
         let _ = tx.send(Command::BrowseHome);
+    });
+
+    let tx = commands.clone();
+    ui.on_go_home(move || {
+        let _ = tx.send(Command::GoHome);
     });
 
     let tx = commands.clone();
@@ -5905,6 +6265,14 @@ fn wire(ui: &AppWindow, commands: mpsc::UnboundedSender<Command>) {
         let _ = tx.send(Command::SettingEdit(
             index.max(0) as usize,
             Edit::Text(text.to_string()),
+        ));
+    });
+
+    let tx = commands.clone();
+    ui.on_setting_accepted(move |index, text| {
+        let _ = tx.send(Command::SettingEdit(
+            index.max(0) as usize,
+            Edit::Submit(text.to_string()),
         ));
     });
 
@@ -6129,8 +6497,8 @@ fn wire(ui: &AppWindow, commands: mpsc::UnboundedSender<Command>) {
     });
 
     let tx = commands.clone();
-    ui.on_now_playing_menu(move || {
-        let _ = tx.send(Command::NowPlayingMenu);
+    ui.on_now_playing_menu(move |y, right| {
+        let _ = tx.send(Command::NowPlayingMenu(y, right));
     });
 
     let tx = commands.clone();
@@ -6366,6 +6734,7 @@ async fn run(
         sent_transport: Arc::new(AtomicU64::new(0)),
         sent_track_actions: Arc::new(AtomicU64::new(0)),
         sent_queue: Arc::new(AtomicU64::new(0)),
+        sent_mode_indicator: Arc::new(AtomicU64::new(0)),
         queue_art: Arc::default(),
         sent_players: Arc::new(AtomicU64::new(0)),
         player_publication: Arc::default(),
@@ -7231,7 +7600,16 @@ impl Backend {
             } else if entry.view.reachable {
                 Err(format!("Not forgotten: {name} is answering again"))
             } else {
-                let others = || registry.iter().filter(|(at, _)| **at != id);
+                let hidden = fixed_group_hidden_ids(&registry);
+                let selectable_other = |at: &DeviceId, other: &Entry| {
+                    *at != id
+                        && !hidden.contains(at)
+                        && other
+                            .sync
+                            .as_ref()
+                            .is_none_or(|s| s.is_selectable() && !s.is_subwoofer() && !s.is_hub())
+                };
+                let others = || registry.iter().filter(|(at, e)| selectable_other(at, e));
                 let next = others()
                     .find(|(_, other)| other.working())
                     .or_else(|| others().next())
@@ -7325,6 +7703,8 @@ impl Backend {
                 _ => false,
             };
             browsing.highlighted.remove(&id);
+            browsing.trail_expiry.retain(|(dev, _), _| *dev != id);
+            browsing.auth_submitted.remove(&id);
             let unstood = browsing.standing_in.is_some_and(|(at, _)| at == id);
             if unstood {
                 browsing.standing_in = None;
@@ -7762,9 +8142,18 @@ impl Backend {
         let preferred = self.prefs.lock().unwrap().default_player;
         let to = {
             let registry = self.registry.lock().unwrap();
+            let hidden = fixed_group_hidden_ids(&registry);
+            let eligible = |at: &DeviceId, entry: &Entry| {
+                !hidden.contains(at)
+                    && entry.working()
+                    && entry
+                        .sync
+                        .as_ref()
+                        .is_none_or(|s| s.is_selectable() && !s.is_subwoofer() && !s.is_hub())
+            };
             if let Some(pref) = preferred
                 && pref != from
-                && registry.get(&pref).is_some_and(Entry::working)
+                && registry.get(&pref).is_some_and(|e| eligible(&pref, e))
             {
                 Some(pref)
             } else {
@@ -7776,7 +8165,7 @@ impl Backend {
                 }
                 registry
                     .iter()
-                    .find(|(at, entry)| **at != from && entry.working())
+                    .find(|(at, entry)| **at != from && eligible(at, entry))
                     .map(|(at, _)| *at)
             }
         };
@@ -8200,6 +8589,7 @@ impl Backend {
         // the memo has: is this still the same sleeve as last time.
         let mut cover_ids: Vec<Option<String>> = Vec::new();
 
+        let show_db = self.prefs.lock().unwrap().volume_db;
         let mut ordered: Vec<(Device, Option<Pixels>, Option<String>, bool)> = {
             let guard = self.registry.lock().unwrap();
             let hidden = fixed_group_hidden_ids(&guard);
@@ -8218,7 +8608,6 @@ impl Backend {
                 .map(|(id, entry)| {
                     let mut view = entry.view.clone();
                     let sync = entry.sync.as_ref();
-                    let show_db = self.prefs.lock().unwrap().volume_db;
                     if show_db && !view.fixed_volume {
                         let db = entry
                             .status
@@ -9262,19 +9651,29 @@ impl Backend {
         // are never held at once and there is no order to get wrong.
         let selected = *self.selected.lock().unwrap();
 
-        // What the player offers to do with the queue. Recognized by what each
-        // action is rather than by what it says: matching on the label is what
-        // the official controller does and it would break on the first player
-        // set to another language.
-        let buttons: Vec<QueueButtonData> = {
+        // What the player offers to do with the queue, plus the queue's
+        // playlist name/modified flag from `/ui/Queue` — both read under this
+        // single `browsing` lock before taking `registry`, keeping lock order
+        // strictly acyclic (`queue_art -> browsing` then `queue_art -> registry`).
+        let (buttons, from_screen): (Vec<QueueButtonData>, Option<(String, bool)>) = {
             let browsing = self.browsing.lock().unwrap();
             let building = browsing.queue_building;
             // Another player's buttons are not drawn under this one's queue:
             // until its own document arrives there are none.
-            browsing
+            let owned = browsing
                 .queue_screen
                 .as_ref()
-                .filter(|(owner, _)| Some(*owner) == selected)
+                .filter(|(owner, _)| Some(*owner) == selected);
+            let from_screen = owned
+                .and_then(|(_, screen)| screen.queue.as_ref())
+                .and_then(|q| {
+                    q.name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .map(|n| (n.to_owned(), q.modified))
+                });
+            let buttons = owned
                 .map(|(_, screen)| {
                     screen
                         .buttons
@@ -9329,7 +9728,8 @@ impl Backend {
                         })
                         .collect()
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (buttons, from_screen)
         };
 
         // A status arrives for the selected player about once a second, and
@@ -9400,6 +9800,16 @@ impl Backend {
                         format!("Queue · {shown} of {} {plural}", queue.length)
                     };
 
+                    let queue_title = match &from_screen {
+                        Some((name, screen_mod))
+                            if *screen_mod || queue.modified.is_some_and(|m| m != 0) =>
+                        {
+                            format!("{name} · edited")
+                        }
+                        Some((name, _)) => name.clone(),
+                        None => "Play Queue".to_owned(),
+                    };
+
                     let unchanged = already_sent(&self.sent_queue, {
                         use std::hash::{Hash, Hasher};
                         let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -9423,6 +9833,7 @@ impl Backend {
                             song.image.hash(&mut hash);
                         }
                         line.hash(&mut hash);
+                        queue_title.hash(&mut hash);
                         cursor_row.hash(&mut hash);
                         live.hash(&mut hash);
                         // The playing row draws the decoder's tier rather than
@@ -9460,6 +9871,7 @@ impl Backend {
                         cursor_row,
                         live,
                         line,
+                        queue_title,
                         unchanged,
                         run,
                     ))
@@ -9471,7 +9883,7 @@ impl Backend {
         // Everything below runs without holding `registry.lock()` so status
         // polls and transport commands for other players never block on
         // `TrackData` construction or artwork cache lookups.
-        let (patch, whole, line, cursor_row, again) = match snapshot {
+        let (patch, whole, line, queue_title, cursor_row, again) = match snapshot {
             Some((
                 id,
                 queue_base,
@@ -9482,6 +9894,7 @@ impl Backend {
                 cursor_row,
                 live,
                 line,
+                queue_title,
                 unchanged,
                 run,
             )) => {
@@ -9600,22 +10013,28 @@ impl Backend {
                 };
 
                 let again = (!lost.is_empty()).then_some((lost, tracks, run));
-                (patch, !can_patch, line, cursor_row, again)
+                (patch, !can_patch, line, queue_title, cursor_row, again)
             }
             None => {
                 // Nothing drawn is nothing waited on.
                 *art = QueueArt::default();
                 let line = "Queue".to_owned();
+                let queue_title = match &from_screen {
+                    Some((name, true)) => format!("{name} · edited"),
+                    Some((name, false)) => name.clone(),
+                    None => "Play Queue".to_owned(),
+                };
                 if already_sent(&self.sent_queue, {
                     use std::hash::{Hash, Hasher};
                     let mut hash = std::collections::hash_map::DefaultHasher::new();
                     line.hash(&mut hash);
+                    queue_title.hash(&mut hash);
                     queue_buttons_fingerprint(&buttons, &mut hash);
                     hash.finish()
                 }) {
                     return;
                 }
-                (Vec::new(), true, line, -1, None)
+                (Vec::new(), true, line, queue_title, -1, None)
             }
         };
 
@@ -9632,30 +10051,6 @@ impl Backend {
         // it. `invoke_from_event_loop` only enqueues, and nothing inside the
         // posted closure touches `queue_art`, so holding it over the call
         // waits on nothing.
-        let queue_title = {
-            let browsing = self.browsing.lock().unwrap();
-            let from_screen = browsing
-                .queue_screen
-                .as_ref()
-                .filter(|(owner, _)| Some(*owner) == selected)
-                .and_then(|(_, screen)| screen.queue.as_ref())
-                .and_then(|q| {
-                    q.name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|n| !n.is_empty())
-                        .map(|n| (n.to_owned(), q.modified))
-                });
-            let modified = selected
-                .and_then(|id| self.with_entry(id, |e| e.queue.as_ref().and_then(|q| q.modified)))
-                .flatten()
-                .is_some_and(|m| m != 0);
-            match from_screen {
-                Some((name, screen_mod)) if screen_mod || modified => format!("{name} · edited"),
-                Some((name, _)) => name,
-                None => "Play Queue".to_owned(),
-            }
-        };
 
         let ui = self.ui.clone();
         let sent_queue = self.sent_queue.clone();
@@ -9953,7 +10348,7 @@ impl Backend {
                     index: 2,
                     label: "Set preset volume".to_owned(),
                     detail: "Recall a specific volume level when this preset plays".to_owned(),
-                    glyph: Some(Glyph::Speaker),
+                    glyph: Some(Glyph::Volume),
                     control: "boolean",
                     on: vol_enabled,
                     available: true,
@@ -9963,11 +10358,11 @@ impl Backend {
                     index: 3,
                     label: "Preset volume".to_owned(),
                     detail: if vol_enabled {
-                        format!("{vol}%")
+                        "Volume recalled when this preset plays".to_owned()
                     } else {
                         "Enable Set preset volume to adjust".to_owned()
                     },
-                    glyph: Some(Glyph::Speaker),
+                    glyph: Some(Glyph::Volume),
                     control: "range",
                     value: vol.to_string(),
                     number: vol as f32,
@@ -10003,7 +10398,7 @@ impl Backend {
                     index: 6,
                     label: "Save preset".to_owned(),
                     detail: format!("Save to Preset {}", page.slot),
-                    glyph: Some(Glyph::Preset),
+                    glyph: Some(Glyph::Check),
                     control: "button",
                     value: "Save".to_owned(),
                     available: page
@@ -10375,68 +10770,48 @@ impl Backend {
             Pane::SduiForm(_) => Showing::Settings,
             Pane::AuthPrompt(_) => Showing::Settings,
         };
+        let stop_sound = browsing.pending_zone_sound_stop.take();
+        let keeps_settings_view = !matches!(browsing.pane, Pane::Stations(_))
+            && matches!(
+                showing,
+                Showing::Settings | Showing::Help | Showing::Web | Showing::Form | Showing::Alarms
+            );
+        let in_help = matches!(browsing.pane, Pane::Help | Pane::HelpDetail(..));
+        let in_settings_nav = matches!(
+            browsing.pane,
+            Pane::Settings(..)
+                | Pane::Zones(_)
+                | Pane::CustomInstall(_)
+                | Pane::UploadSetting(_)
+                | Pane::Alarms(_)
+                | Pane::Web(..)
+                | Pane::Form(_)
+        );
         // Everything below publishes, and the publishers take this lock
         // themselves.
         drop(browsing);
+        if let Some(dev) = stop_sound {
+            stop_zone_test_sound(self, dev);
+        }
 
         let large = matches!(showing, Showing::NowPlaying);
         let customising = matches!(showing, Showing::Customise);
-        // Cleared here rather than only by `publish_alarms`, which is the one
-        // publisher that can set it and only runs while the alarms pane is up.
-        // Left to that alone, walking out of a half-made alarm — to Search, to
-        // Home, anywhere — left its time and days strip pinned across the
-        // bottom of whatever came next. Every flag that says "this pane is
-        // showing" has to be answered by whichever pane actually is.
-        //
-        // Safe to set false unconditionally: `publish_alarms` runs after this
-        // in the same queue and puts the real value back.
         let ui = self.ui.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = ui.upgrade() {
                 ui.set_now_playing(large);
                 ui.set_customising(customising);
                 ui.set_alarm_editing(false);
-                // And the stations pane, for the same reason as the two
-                // above: `publish_stations` can only ever set this true, so
-                // walking away from the pane would leave it drawn over
-                // whatever came next. Safe to clear unconditionally —
-                // `publish_stations` runs later in the same queue when the
-                // pane really is up, and puts it back.
                 ui.set_in_stations(false);
-                // With it, the note that one of its two boxes has the caret.
-                // That is set by the boxes themselves and cleared by them when
-                // the caret leaves — but a box that is destroyed while it
-                // still holds the caret never says so, and left true it would
-                // suppress the keyboard handback on every other pane for the
-                // life of the window. `browse-typing` is the older version of
-                // exactly that mistake; see the note on `claim`.
+                ui.set_in_help(in_help);
+                ui.set_in_settings_nav(in_settings_nav);
                 ui.set_station_typing(false);
-                // And the same note for a settings row's field, which is set
-                // by the field and deliberately never cleared by it: the row
-                // it sits in is destroyed whenever the model is replaced, and
-                // a field destroyed while it holds the caret has no way to say
-                // so. Every change of pane comes through here, and by then
-                // whatever was being typed into a settings row is behind us.
                 ui.set_settings_typing(false);
-                // And the settings rows, which look answered but are not.
-                // `publish_settings` clears this whenever the pane is no
-                // longer a settings page — but the Stations, Playlists and
-                // Edit-preset panes are dispatched as `Showing::Settings` and
-                // go to their own publisher instead, so `publish_settings`
-                // never runs for them and never gets the chance. The two that
-                // draw settings-shaped rows put it back through
-                // `send_settings`; the stations pane does not, and so came up
-                // with the player's Alarms, Sleep timer, Audio and Player rows
-                // still stacked underneath its list.
-                ui.set_in_settings(false);
-                // Back closes both of these outright — see the arm in
-                // `Command::BrowseBack` that puts them back to `Pane::Browse`
-                // — so there is always somewhere to go. Neither publisher says
-                // so, though, and the flag is left reading for the browse
-                // screen underneath: opened from a top-level screen it is
-                // false, and Escape refused to close them. The same overlay
-                // opened one screen deeper closed on the first press, which is
-                // the sort of difference nobody can account for.
+                // Keep `in-settings` steady across transitions between two
+                // settings-shaped panes so the panel never blinks for one frame.
+                if !keeps_settings_view {
+                    ui.set_in_settings(false);
+                }
                 if large || customising {
                     ui.set_browse_can_go_back(true);
                 }
@@ -10588,9 +10963,18 @@ impl Backend {
             let title = format!("Sign in to {}", page.device.host);
             let rows = vec![
                 SettingData {
-                    label: "Authentication required".to_owned(),
-                    detail: "This player requires HTTP Basic credentials to access its controls."
-                        .to_owned(),
+                    label: if page.failed {
+                        "Authentication failed".to_owned()
+                    } else {
+                        "Authentication required".to_owned()
+                    },
+                    detail: if page.failed {
+                        "Check your username and password and try again.".to_owned()
+                    } else {
+                        "This player requires HTTP Basic credentials to access its controls."
+                            .to_owned()
+                    },
+                    glyph: Some(Glyph::Secret),
                     available: true,
                     ..SettingData::blank()
                 },
@@ -10618,7 +11002,7 @@ impl Backend {
                     index: 2,
                     label: "Sign in".to_owned(),
                     detail: "Save credentials for this session and reconnect".to_owned(),
-                    glyph: Some(Glyph::Save),
+                    glyph: Some(Glyph::Check),
                     control: "button",
                     value: "Sign in".to_owned(),
                     available: !page.username.trim().is_empty(),
@@ -10679,7 +11063,7 @@ impl Backend {
                 index: page.action.inputs.len() as i32,
                 label: title.clone(),
                 detail: "Submit form to player".to_owned(),
-                glyph: Some(Glyph::Save),
+                glyph: Some(Glyph::Check),
                 control: "button",
                 value: "Submit".to_owned(),
                 available: true,
@@ -10726,30 +11110,35 @@ impl Backend {
                 index: 0,
                 label: "File path".to_owned(),
                 detail: "Enter the full path to the file to upload".to_owned(),
-                glyph: Some(Glyph::Settings),
+                glyph: Some(Glyph::Folder),
                 control: "text",
                 value: page.path.clone(),
-                available: true,
+                available: !page.uploading,
                 as_typed: true,
                 ..SettingData::blank()
             });
             rows.push(SettingData {
                 index: 1,
                 label: page.setting.label().to_owned(),
-                detail: if page.path.trim().is_empty() {
+                detail: if page.uploading {
+                    "Uploading file to player…".to_owned()
+                } else if page.path.trim().is_empty() {
                     "Specify a file path above first".to_owned()
                 } else {
                     format!("Upload {}", page.path.trim())
                 },
-                glyph: Some(Glyph::Settings),
+                glyph: Some(Glyph::Upload),
                 control: "button",
-                value: page
-                    .setting
-                    .confirm_action
-                    .as_ref()
-                    .and_then(|c| c.positive.clone())
-                    .unwrap_or_else(|| "Upload".to_owned()),
-                available: !page.path.trim().is_empty(),
+                value: if page.uploading {
+                    "Uploading…".to_owned()
+                } else {
+                    page.setting
+                        .confirm_action
+                        .as_ref()
+                        .and_then(|c| c.positive.clone())
+                        .unwrap_or_else(|| "Upload".to_owned())
+                },
+                available: !page.uploading && !page.path.trim().is_empty(),
                 ..SettingData::blank()
             });
             (rows, page.setting.label().to_owned())
@@ -11171,7 +11560,6 @@ impl Backend {
                 let era = browsing.era;
                 browsing.screen_actions.clear();
                 drop(browsing);
-                self.publish_screen_actions(Vec::new());
                 if self.send_browse(
                     Vec::new(),
                     Vec::new(),
@@ -11181,6 +11569,7 @@ impl Backend {
                     "Browse".into(),
                     false,
                     None,
+                    Vec::new(),
                     era,
                     false,
                     seq,
@@ -11243,9 +11632,14 @@ impl Backend {
                         Some("list") => "List".to_owned(),
                         _ => "View".to_owned(),
                     });
+                let glyph = match style.kind.as_deref() {
+                    Some("grid") => Glyph::Grid,
+                    Some("list") => Glyph::List,
+                    _ => Glyph::Grid,
+                };
                 let idx = screen_actions_store.len() as i32;
                 screen_actions_store.push((act.clone(), true));
-                screen_actions_ui.push((idx, label, Some(Glyph::Settings)));
+                screen_actions_ui.push((idx, label, Some(glyph)));
             }
             for ma in &screen.menu_actions {
                 if let Some(act) = &ma.action {
@@ -11267,6 +11661,10 @@ impl Backend {
                 .iter()
                 .filter(|s| s.kind == SectionKind::List && s.title.is_some())
                 .count();
+            let has_selector_menu = screen
+                .sections
+                .iter()
+                .any(|s| s.kind == SectionKind::SelectorMenu && !s.items.is_empty());
 
             // Whatever order Customize Home last put these in. `ordinal` stays
             // the section's real index throughout, because every action
@@ -11433,12 +11831,15 @@ impl Backend {
                     }
                     continue;
                 }
-                // The service picker / sort menu belongs beside the title. If a
-                // screen carries both a service selector and a sort menu, the
-                // sort menu options go into the header action pills so neither
-                // overwrites the other.
+                // The service picker belongs beside the title; if a screen also
+                // carries a sort menu (even if the sort menu appears first in
+                // XML order), sort options go into the header action pills so
+                // the service selector is never overwritten.
                 if kind == 2 {
-                    if selector.is_empty() {
+                    if selector.is_empty()
+                        && (section.kind == SectionKind::SelectorMenu
+                            || (section.kind == SectionKind::SortMenu && !has_selector_menu))
+                    {
                         selector = rows;
                     } else if section.kind == SectionKind::SortMenu {
                         for item in &section.items {
@@ -11523,7 +11924,6 @@ impl Backend {
             )
         };
 
-        self.publish_screen_actions(screen_actions_ui);
         if !self.send_browse(
             blocks,
             selector,
@@ -11533,6 +11933,7 @@ impl Backend {
             title,
             can_go_back,
             search,
+            screen_actions_ui,
             era,
             paged,
             seq,
@@ -11553,27 +11954,6 @@ impl Backend {
         if !already_sent(&self.sent_era, era) {
             self.scroll_browse_to(0);
         }
-    }
-
-    fn publish_screen_actions(&self, actions: Vec<(i32, String, Option<Glyph>)>) {
-        let ui = self.ui.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(ui) = ui.upgrade() else { return };
-            let icons = Icons::get(&ui);
-            let buttons: Vec<ActionButton> = actions
-                .into_iter()
-                .map(|(index, label, glyph)| ActionButton {
-                    index,
-                    label: label.into(),
-                    glyph: match glyph {
-                        Some(g) => glyph_image(&icons, g),
-                        None => Default::default(),
-                    },
-                    primary: false,
-                })
-                .collect();
-            ui.set_browse_screen_actions(ModelRc::new(VecModel::from(buttons)));
-        });
     }
 
     /// The letters a long list can be jumped to.
@@ -11665,6 +12045,7 @@ impl Backend {
         title: String,
         can_go_back: bool,
         search: Option<String>,
+        screen_actions: Vec<(i32, String, Option<Glyph>)>,
         era: u64,
         paged: bool,
         seq: u64,
@@ -11696,6 +12077,7 @@ impl Backend {
                 &title,
                 can_go_back,
                 search.as_ref(),
+                &screen_actions,
             ),
         ) {
             // The rows on screen are already these — but the title and the
@@ -12005,6 +12387,19 @@ impl Backend {
                 Some(glyph) => glyph_image(&icons, glyph),
                 None => icons.get_info(),
             });
+            let screen_action_buttons: Vec<ActionButton> = screen_actions
+                .into_iter()
+                .map(|(index, label, glyph)| ActionButton {
+                    index,
+                    label: label.into(),
+                    glyph: match glyph {
+                        Some(g) => glyph_image(&icons, g),
+                        None => Default::default(),
+                    },
+                    primary: false,
+                })
+                .collect();
+            ui.set_browse_screen_actions(ModelRc::new(VecModel::from(screen_action_buttons)));
             ui.set_browse_paged(paged);
             ui.set_browse_title(title.into());
             ui.set_browse_can_go_back(can_go_back);
@@ -12034,12 +12429,15 @@ impl Backend {
     /// Kept out of the device model on purpose: the position advances once a
     /// second, and rebuilding every row for it would re-upload every cover on
     fn publish_mode_indicator(&self) {
+        let selection = self.selection();
         let (mode_text, mode_button) = {
             let browsing = self.browsing.lock().unwrap();
-            if let Some(mi) = browsing
-                .trail
-                .last()
-                .and_then(|c| c.screen.mode_indicator.as_ref())
+            let same_player = self.browsing_selected(&browsing, selection).is_some();
+            if same_player
+                && let Some(mi) = browsing
+                    .trail
+                    .last()
+                    .and_then(|c| c.screen.mode_indicator.as_ref())
             {
                 let btn = mi
                     .buttons
@@ -12053,6 +12451,16 @@ impl Backend {
                 (String::new(), String::new())
             }
         };
+        let fp = {
+            use std::hash::{Hash, Hasher};
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            mode_text.hash(&mut hash);
+            mode_button.hash(&mut hash);
+            hash.finish()
+        };
+        if already_sent(&self.sent_mode_indicator, fp) {
+            return;
+        }
         let ui_mode = self.ui.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = ui_mode.upgrade() {
@@ -12282,6 +12690,8 @@ enum Edit {
     /// Dual-range `(low, high)` bounds (e.g. Volume Limits).
     DualNumber(f32, f32),
     Text(String),
+    /// Enter pressed inside an `as_typed: true` text/password input.
+    Submit(String),
 }
 
 /// The Help menu.
@@ -12311,7 +12721,7 @@ const HELP_ENTRIES: &[(&str, HelpKind, &str, Glyph)] = &[
         "Keyboard Shortcuts",
         HelpKind::Shortcuts,
         "Playback, volume, queue and preset keys",
-        Glyph::Info,
+        Glyph::Keyboard,
     ),
     (
         "Upgrade Check",
@@ -12366,7 +12776,15 @@ fn shortcut_rows() -> Vec<(String, String)> {
         ("Toggle Play Queue".to_owned(), format!("{mod_key} + J")),
         ("Toggle Now Playing".to_owned(), format!("{mod_key} + L")),
         ("Open Settings".to_owned(), format!("{mod_key} + O")),
-        ("Back / Close dialog".to_owned(), "Escape".to_owned()),
+        ("Go back".to_owned(), "Escape  or  Backspace".to_owned()),
+        (
+            "Jump to start / end of list".to_owned(),
+            "Home / End".to_owned(),
+        ),
+        (
+            "Jump to letter in indexed list".to_owned(),
+            "A–Z".to_owned(),
+        ),
     ]
 }
 
@@ -12496,7 +12914,7 @@ fn walk_settings_with(
                     (
                         lo,
                         hi,
-                        format!("{}..{}", lo.round() as i64, hi.round() as i64),
+                        format!("{} to {}", lo.round() as i64, hi.round() as i64),
                     )
                 } else {
                     (setting.number().unwrap_or(0.0), bounds.max, String::new())
@@ -12654,7 +13072,7 @@ fn append_app_preferences(rows: &mut Vec<SettingData>, prefs: &prefs::Prefs, own
         index: APP_PREF_VOLUME_DB as i32,
         label: "Show volume in dB".to_owned(),
         detail: "Display player volume in decibels instead of percentage where reported".to_owned(),
-        glyph: Some(Glyph::Speaker),
+        glyph: Some(Glyph::Volume),
         control: "boolean",
         on: prefs.volume_db,
         available: true,
@@ -12679,7 +13097,7 @@ fn append_app_preferences(rows: &mut Vec<SettingData>, prefs: &prefs::Prefs, own
         label: "Fixed groups & pairing".to_owned(),
         detail: "Stereo pairs, surround zones, named multi-player groups, and Subwoofer+"
             .to_owned(),
-        glyph: Some(Glyph::Speaker),
+        glyph: Some(Glyph::Grouped),
         control: "link",
         available: true,
         ..SettingData::blank()
@@ -12688,7 +13106,7 @@ fn append_app_preferences(rows: &mut Vec<SettingData>, prefs: &prefs::Prefs, own
         index: APP_PREF_CUSTOM_INSTALL as i32,
         label: "Custom installation · Room names".to_owned(),
         detail: "Rename players in bulk, sorted by room name or IP address".to_owned(),
-        glyph: Some(Glyph::Settings),
+        glyph: Some(Glyph::Edit),
         control: "link",
         available: true,
         ..SettingData::blank()
@@ -13109,13 +13527,15 @@ async fn open_screen(backend: Backend, id: DeviceId, uri: String, arrive: Arrive
                     as u32;
                 let seen_cursors = std::collections::HashSet::from([uri.clone()]);
                 let expiry_meta = screen.expiry;
-                if let Some(exp) = expiry_meta {
-                    browsing.trail_expiry.insert(
-                        uri.clone(),
-                        (Instant::now() + Duration::from_secs(exp.seconds), exp),
-                    );
+                if let Some(exp) = expiry_meta
+                    && let Some(deadline) =
+                        Instant::now().checked_add(Duration::from_secs(exp.seconds))
+                {
+                    browsing
+                        .trail_expiry
+                        .insert((id, uri.clone()), (deadline, exp));
                 } else {
-                    browsing.trail_expiry.remove(&uri);
+                    browsing.trail_expiry.remove(&(id, uri.clone()));
                 }
                 browsing.trail.push(Crumb {
                     uri,
@@ -14489,34 +14909,63 @@ async fn run_action_inner(
                     .iter()
                     .map(|i| i.value.clone().unwrap_or_default())
                     .collect();
-                {
+                let opened = {
                     let mut browsing = backend.browsing.lock().unwrap();
-                    browsing.show(Pane::SduiForm(Box::new(SduiFormPage {
-                        device: id,
-                        action,
-                        values,
-                    })));
+                    if selection.is_some_and(|s| !backend.still_selected(s)) {
+                        false
+                    } else {
+                        browsing.show(Pane::SduiForm(Box::new(SduiFormPage {
+                            device: id,
+                            action,
+                            values,
+                        })));
+                        true
+                    }
+                };
+                if opened {
+                    backend.publish_pane();
                 }
-                backend.publish_pane();
             }
         }
 
         ActionKind::AppLink => {
-            let safe_target = |raw: Option<&str>| -> Option<String> {
+            let native_app = action
+                .desktop_app
+                .as_deref()
+                .map(str::trim)
+                .filter(|raw| {
+                    let lower = raw.to_ascii_lowercase();
+                    lower.starts_with("spotify:")
+                        || lower.starts_with("tidal:")
+                        || lower.starts_with("qobuz:")
+                        || lower.starts_with("apple-music:")
+                })
+                .map(str::to_owned);
+            let web_fallback = |raw: Option<&str>| -> Option<String> {
                 let raw = raw?.trim();
                 let lower = raw.to_ascii_lowercase();
-                let allowed = lower.starts_with("https://")
-                    || lower.starts_with("http://")
-                    || lower.starts_with("spotify:")
-                    || lower.starts_with("tidal:")
-                    || lower.starts_with("qobuz:")
-                    || lower.starts_with("apple-music:");
-                allowed.then(|| raw.to_owned())
+                (lower.starts_with("https://") || lower.starts_with("http://"))
+                    .then(|| raw.to_owned())
             };
-            if let Some(target) = safe_target(action.desktop_app.as_deref())
-                .or_else(|| safe_target(action.desktop_install.as_deref()))
-            {
-                open_in_browser(&backend.ui, target).await;
+            let fallback = web_fallback(action.desktop_install.as_deref())
+                .or_else(|| web_fallback(action.desktop_app.as_deref()));
+
+            if let Some(app_uri) = native_app {
+                let launch = app_uri.clone();
+                let opened = tokio::task::spawn_blocking(move || open::that_detached(&launch))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .is_some();
+                if !opened {
+                    if let Some(install_url) = fallback {
+                        open_in_browser(&backend.ui, install_url).await;
+                    } else {
+                        say(&backend.ui, "Could not open companion app");
+                    }
+                }
+            } else if let Some(install_url) = fallback {
+                open_in_browser(&backend.ui, install_url).await;
             } else {
                 say(&backend.ui, "Unsupported external app link");
             }
@@ -14530,6 +14979,7 @@ async fn run_action_inner(
 
 fn apply_close_screen(backend: &Backend) {
     let mut changed = false;
+    let mut left_screen = false;
     {
         let mut browsing = backend.browsing.lock().unwrap();
         match browsing.pane {
@@ -14537,6 +14987,7 @@ fn apply_close_screen(backend: &Backend) {
                 browsing.trail.pop();
                 browsing.moved_on();
                 changed = true;
+                left_screen = true;
             }
             Pane::SduiForm(_) | Pane::Playlists(_) => {
                 browsing.show(Pane::Browse);
@@ -14544,6 +14995,9 @@ fn apply_close_screen(backend: &Backend) {
             }
             _ => {}
         }
+    }
+    if left_screen {
+        backend.walk_browse_returned();
     }
     if changed {
         backend.publish_pane();
@@ -14566,15 +15020,33 @@ fn handle_auth_prompt_action(backend: &Backend, index: usize, edit: Option<Edit>
                 backend.publish_auth_prompt();
             }
         }
+        (0, Some(Edit::Submit(user))) => {
+            {
+                let mut browsing = backend.browsing.lock().unwrap();
+                if let Pane::AuthPrompt(page) = &mut browsing.pane {
+                    page.username = user;
+                }
+            }
+            handle_auth_prompt_action(backend, 2, None);
+        }
         (1, Some(Edit::Text(pass))) => {
             let mut browsing = backend.browsing.lock().unwrap();
             if let Pane::AuthPrompt(page) = &mut browsing.pane {
                 page.password = pass;
             }
         }
+        (1, Some(Edit::Submit(pass))) => {
+            {
+                let mut browsing = backend.browsing.lock().unwrap();
+                if let Pane::AuthPrompt(page) = &mut browsing.pane {
+                    page.password = pass;
+                }
+            }
+            handle_auth_prompt_action(backend, 2, None);
+        }
         (2, None) => {
             let creds = {
-                let browsing = backend.browsing.lock().unwrap();
+                let mut browsing = backend.browsing.lock().unwrap();
                 let Pane::AuthPrompt(page) = &browsing.pane else {
                     return;
                 };
@@ -14582,11 +15054,17 @@ fn handle_auth_prompt_action(backend: &Backend, index: usize, edit: Option<Edit>
                 if user.is_empty() {
                     return;
                 }
-                (page.device, user, page.password.clone())
+                let device = page.device;
+                let pass = page.password.clone();
+                browsing.auth_submitted.insert(device);
+                (device, user, pass)
             };
             let (id, user, pass) = creds;
-            if let Some(client) = backend.with_entry(id, |e| e.client.clone()) {
+            if let Some((client, poll)) =
+                backend.with_entry(id, |e| (e.client.clone(), e.poll.clone()))
+            {
                 client.set_credentials(Some((user, pass)));
+                poll.heard();
                 backend.browsing.lock().unwrap().show(Pane::Browse);
                 backend.publish_pane();
                 let _ = backend.commands.send(Command::Select(id));
@@ -14683,6 +15161,15 @@ async fn network_monitor(
                 m.query().await;
             });
         }
+        // Wake unreachable players from backoff immediately after wake/network change.
+        {
+            let guard = backend.registry.lock().unwrap();
+            for entry in guard.values() {
+                if !entry.view.reachable {
+                    entry.poll.heard();
+                }
+            }
+        }
         tokio::spawn(refresh_all_syncs(backend.clone()));
         let _ = backend.commands.send(Command::RefreshCurrentScreen);
     }
@@ -14691,6 +15178,11 @@ async fn network_monitor(
 #[cfg(not(test))]
 async fn dsd_monitor(backend: Backend) {
     let mut warned_missing_ffmpeg = false;
+    let mut last_dir: Option<String> = None;
+    let mut failed_files: std::collections::HashSet<(
+        std::path::PathBuf,
+        Option<std::time::SystemTime>,
+    )> = std::collections::HashSet::new();
     let mut ticker = tokio::time::interval(Duration::from_secs(15));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -14698,27 +15190,42 @@ async fn dsd_monitor(backend: Backend) {
         let dir = backend.prefs.lock().unwrap().dsd_dir.clone();
         let Some(dir) = dir.filter(|d| !d.trim().is_empty()) else {
             warned_missing_ffmpeg = false;
+            last_dir = None;
+            failed_files.clear();
             continue;
         };
+        if last_dir.as_deref() != Some(dir.as_str()) {
+            last_dir = Some(dir.clone());
+            failed_files.clear();
+        }
         let path = std::path::PathBuf::from(dir);
-        let outcome = tokio::task::spawn_blocking(move || dsd::convert_pending(&path))
+        let skip = failed_files.clone();
+        let outcome = tokio::task::spawn_blocking(move || dsd::convert_pending(&path, &skip))
             .await
-            .unwrap_or(dsd::ConvertOutcome::Converted(0));
+            .unwrap_or(dsd::ConvertOutcome::Converted {
+                converted: 0,
+                failed: Vec::new(),
+            });
         match outcome {
-            dsd::ConvertOutcome::Converted(0) => {}
-            dsd::ConvertOutcome::Converted(n) => {
-                warned_missing_ffmpeg = false;
-                say(
-                    &backend.ui,
-                    format!(
-                        "Converted {n} DSD {} to 88.2 kHz / 24-bit FLAC",
-                        if n == 1 { "file" } else { "files" }
-                    ),
-                );
-                if let Some((id, _)) = backend.selection()
-                    && let Some(client) = backend.with_entry(id, |e| e.client.clone())
-                {
-                    let _ = client.reindex().await;
+            dsd::ConvertOutcome::Converted { converted, failed } => {
+                for (src, mtime, err) in failed {
+                    tracing::warn!("DSD conversion error: {err}");
+                    failed_files.insert((src, mtime));
+                }
+                if converted > 0 {
+                    warned_missing_ffmpeg = false;
+                    say(
+                        &backend.ui,
+                        format!(
+                            "Converted {converted} DSD {} to 88.2 kHz / 24-bit FLAC",
+                            if converted == 1 { "file" } else { "files" }
+                        ),
+                    );
+                    if let Some((id, _)) = backend.selection()
+                        && let Some(client) = backend.with_entry(id, |e| e.client.clone())
+                    {
+                        let _ = client.reindex().await;
+                    }
                 }
             }
             dsd::ConvertOutcome::NoFfmpeg => {
@@ -14726,9 +15233,6 @@ async fn dsd_monitor(backend: Backend) {
                     warned_missing_ffmpeg = true;
                     say(&backend.ui, "DSD conversion requires ffmpeg on PATH");
                 }
-            }
-            dsd::ConvertOutcome::Failed(err) => {
-                tracing::warn!("DSD conversion error: {err}");
             }
         }
     }
@@ -14744,6 +15248,19 @@ fn handle_sdui_form_action(backend: &Backend, index: usize, edit: Option<Edit>) 
                 *slot = text;
             }
         }
+        Some(Edit::Submit(text)) => {
+            let submit_idx = {
+                let mut browsing = backend.browsing.lock().unwrap();
+                let Pane::SduiForm(page) = &mut browsing.pane else {
+                    return;
+                };
+                if let Some(slot) = page.values.get_mut(index) {
+                    *slot = text;
+                }
+                page.action.inputs.len()
+            };
+            handle_sdui_form_action(backend, submit_idx, None);
+        }
         None => {
             let submit = {
                 let browsing = backend.browsing.lock().unwrap();
@@ -14755,7 +15272,16 @@ fn handle_sdui_form_action(backend: &Backend, index: usize, edit: Option<Edit>) 
                 }
                 let mut pairs = Vec::with_capacity(page.action.inputs.len());
                 for (i, input) in page.action.inputs.iter().enumerate() {
-                    let val = page.values.get(i).cloned().unwrap_or_default();
+                    let raw = page.values.get(i).cloned().unwrap_or_default();
+                    let val = if input
+                        .kind
+                        .as_deref()
+                        .is_some_and(|k| k.eq_ignore_ascii_case("password"))
+                    {
+                        raw
+                    } else {
+                        raw.trim().to_owned()
+                    };
                     match input.kind.as_deref() {
                         Some("email") if !val.contains('@') || !val.contains('.') => {
                             say(
@@ -14767,7 +15293,7 @@ fn handle_sdui_form_action(backend: &Backend, index: usize, edit: Option<Edit>) 
                             );
                             return;
                         }
-                        Some("number") if val.trim().parse::<f64>().is_err() => {
+                        Some("number") if val.parse::<f64>().is_err() => {
                             say(
                                 &backend.ui,
                                 format!(
@@ -14778,8 +15304,7 @@ fn handle_sdui_form_action(backend: &Backend, index: usize, edit: Option<Edit>) 
                             return;
                         }
                         Some("url")
-                            if !val.trim().starts_with("http://")
-                                && !val.trim().starts_with("https://") =>
+                            if !val.starts_with("http://") && !val.starts_with("https://") =>
                         {
                             say(
                                 &backend.ui,
@@ -14804,18 +15329,30 @@ fn handle_sdui_form_action(backend: &Backend, index: usize, edit: Option<Edit>) 
             let Some(client) = backend.with_entry(id, |e| e.client.clone()) else {
                 return;
             };
-            let selection = backend.selection().map(|(_, s)| s);
-            backend.browsing.lock().unwrap().show(Pane::Browse);
-            backend.publish_pane();
+            let selection = backend.selection_of(id);
             let backend = backend.clone();
             tokio::spawn(async move {
                 match client.follow(&uri).await {
                     Ok(Some(dialog)) => {
+                        {
+                            let mut browsing = backend.browsing.lock().unwrap();
+                            if matches!(&browsing.pane, Pane::SduiForm(p) if p.device == id) {
+                                browsing.show(Pane::Browse);
+                            }
+                        }
+                        backend.publish_pane();
                         if let Some(sel) = selection {
                             offer_dialog(&backend, id, sel, dialog);
                         }
                     }
                     Ok(None) => {
+                        {
+                            let mut browsing = backend.browsing.lock().unwrap();
+                            if matches!(&browsing.pane, Pane::SduiForm(p) if p.device == id) {
+                                browsing.show(Pane::Browse);
+                            }
+                        }
+                        backend.publish_pane();
                         if let Some(text) = &action.notification {
                             say(&backend.ui, text.clone());
                         }
@@ -15053,8 +15590,19 @@ async fn read_sync(backend: &Backend, id: DeviceId, client: &Client) -> Option<S
         }
     };
     if let Some(master_id) = promote_to {
-        *backend.selected.lock().unwrap() = Some(master_id);
-        let _ = backend.commands.send(Command::Carried(master_id));
+        let moved = {
+            let mut selected = backend.selected.lock().unwrap();
+            if *selected == Some(id) {
+                *selected = Some(master_id);
+                backend.selections.fetch_add(1, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        };
+        if moved {
+            let _ = backend.commands.send(Command::Carried(master_id));
+        }
     }
 
     // Every row's role can change when one player's grouping does — the leader
@@ -17082,6 +17630,7 @@ async fn fetch_more_queue(
     let outcome = {
         let mut guard = backend.registry.lock().unwrap();
         let Some(entry) = guard.get_mut(&id) else {
+            drop(guard);
             backend.browsing.lock().unwrap().fetching_queue = false;
             return;
         };
@@ -18208,7 +18757,9 @@ async fn run_commands(
                         Ok(config) => config,
                         Err(e) => {
                             if e.is_unauthorized() {
-                                let _ = backend.commands.send(Command::PromptAuth(id));
+                                if backend.still_selected(selection) {
+                                    let _ = backend.commands.send(Command::PromptAuth(id));
+                                }
                                 return;
                             }
                             tracing::warn!(%id, "could not read its configuration: {e}");
@@ -18374,6 +18925,30 @@ async fn run_commands(
                 continue;
             }
 
+            Command::GoHome => {
+                let Some(id) = *backend.selected.lock().unwrap() else {
+                    continue;
+                };
+                let home_uri = {
+                    let mut browsing = backend.browsing.lock().unwrap();
+                    if browsing.configured == Some(id) {
+                        browsing.light(id, (0, 0));
+                        browsing.show(Pane::Browse);
+                        browsing.screens.first().map(|(_, uri)| uri.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(uri) = home_uri {
+                    backend.publish_sidebar();
+                    backend.publish_pane();
+                    tokio::spawn(open_screen(backend.clone(), id, uri, Arrive::Root));
+                } else {
+                    let _ = backend.commands.send(Command::BrowseHome);
+                }
+                continue;
+            }
+
             Command::BrowseBack => {
                 // One level, whatever a level is where you are standing: out of
                 // a page reached from Help back to Help, out of a settings
@@ -18384,6 +18959,7 @@ async fn run_commands(
                 // pane, since that is the only level whose covers are still
                 // being fetched.
                 let mut left_screen = false;
+                let mut zone_sound_stop: Option<DeviceId> = None;
                 let moved = {
                     let mut browsing = backend.browsing.lock().unwrap();
                     match &mut browsing.pane {
@@ -18416,6 +18992,18 @@ async fn run_commands(
                             browsing.show(Pane::Browse);
                             true
                         }
+                        Pane::CustomInstall(page) if page.from.is_some() => {
+                            if let Some(prev) = page.from.take() {
+                                browsing.show(*prev);
+                            }
+                            true
+                        }
+                        Pane::UploadSetting(page) if page.from.is_some() => {
+                            if let Some(prev) = page.from.take() {
+                                browsing.show(*prev);
+                            }
+                            true
+                        }
                         Pane::EditPreset(_)
                         | Pane::CustomInstall(_)
                         | Pane::UploadSetting(_)
@@ -18433,23 +19021,31 @@ async fn run_commands(
                             true
                         }
                         Pane::Zones(page) => {
-                            if let Some(sound_dev) = page.active_sound_device()
-                                && let Some(client) =
-                                    backend.with_entry(sound_dev, |e| e.client.clone())
-                            {
-                                tokio::spawn(async move {
-                                    let _ = client.play_test_sound(false, 20, false, None).await;
-                                });
-                            }
+                            zone_sound_stop = page.active_sound_device();
                             match page.step {
                                 zones::ZonesStep::List => {
-                                    browsing.show(Pane::Browse);
+                                    let next = page.from.take().map(|p| *p).unwrap_or(Pane::Browse);
+                                    browsing.show(next);
+                                }
+                                zones::ZonesStep::PairSecondary
+                                    if page
+                                        .secondary
+                                        .as_ref()
+                                        .is_some_and(|s| s.selected_index.is_some()) =>
+                                {
+                                    if let Some(sec) = page.secondary.as_mut() {
+                                        sec.selected_index = None;
+                                    }
                                 }
                                 zones::ZonesStep::SelectPlayers
                                 | zones::ZonesStep::EditFixedGroup
                                 | zones::ZonesStep::PairSubwoofer
                                 | zones::ZonesStep::PairSecondary => {
-                                    page.reset_wizard();
+                                    if let Some(prev) = page.from.take() {
+                                        browsing.show(*prev);
+                                    } else {
+                                        page.reset_wizard();
+                                    }
                                 }
                                 zones::ZonesStep::NameZone => {
                                     page.step = zones::ZonesStep::SelectPlayers;
@@ -18459,9 +19055,11 @@ async fn run_commands(
                                     page.step = zones::ZonesStep::NameZone;
                                 }
                                 zones::ZonesStep::SurroundRearOrigin => {
+                                    page.playing_rear_noise = false;
                                     page.step = zones::ZonesStep::SurroundFront;
                                 }
                                 zones::ZonesStep::SurroundDistances => {
+                                    page.playing_rear_noise = false;
                                     page.step = if page.selected.len() > 2 {
                                         zones::ZonesStep::SurroundRearOrigin
                                     } else {
@@ -18476,6 +19074,11 @@ async fn run_commands(
                                 Whence::Help => Pane::Help,
                                 Whence::Browse => Pane::Browse,
                                 Whence::NowPlaying => Pane::NowPlaying,
+                                Whence::Shortcuts => browsing
+                                    .shortcuts_from
+                                    .take()
+                                    .map(|p| *p)
+                                    .unwrap_or(Pane::Browse),
                             };
                             browsing.show(back);
                             true
@@ -18512,11 +19115,12 @@ async fn run_commands(
                             if deeper {
                                 browsing.trail.pop();
                                 let now = Instant::now();
+                                let dev = browsing.device;
                                 while browsing.trail.len() > 1 {
                                     let uri = browsing.trail.last().map(|c| c.uri.clone());
-                                    if let Some(uri) = uri
+                                    if let (Some(dev), Some(uri)) = (dev, uri)
                                         && let Some((deadline, exp)) =
-                                            browsing.trail_expiry.get(&uri)
+                                            browsing.trail_expiry.get(&(dev, uri))
                                         && now >= *deadline
                                         && exp.on_expiry == bluos::screen::ExpiryAction::Invalidate
                                     {
@@ -18532,6 +19136,9 @@ async fn run_commands(
                         }
                     }
                 };
+                if let Some(sound_dev) = zone_sound_stop {
+                    stop_zone_test_sound(&backend, sound_dev);
+                }
                 if left_screen {
                     // The bump above is only read when the task fetching
                     // covers next wakes, and nothing is opening a screen here
@@ -18541,9 +19148,9 @@ async fn run_commands(
                     backend.walk_browse_returned();
                     let needs_refresh = {
                         let b = backend.browsing.lock().unwrap();
-                        b.trail.last().is_some_and(|c| {
+                        b.device.zip(b.trail.last()).is_some_and(|(dev, c)| {
                             b.trail_expiry
-                                .get(&c.uri)
+                                .get(&(dev, c.uri.clone()))
                                 .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
                         })
                     };
@@ -18623,7 +19230,9 @@ async fn run_commands(
 
             Command::VolumeStep(id, delta) => {
                 let current = backend.with_entry(id, |e| {
-                    if e.sync.as_ref().is_some_and(SyncStatus::is_fixed_volume) {
+                    if e.view.fixed_volume
+                        || e.sync.as_ref().is_some_and(SyncStatus::is_fixed_volume)
+                    {
                         None
                     } else {
                         Some(e.view.volume)
@@ -18642,7 +19251,14 @@ async fn run_commands(
             }
 
             Command::LoadPreset(id, slot) => {
-                if let Some(client) = backend.with_entry(id, |e| e.client.clone()) {
+                let allowed = backend.with_entry(id, |e| {
+                    if e.upgrade_in_flight() {
+                        None
+                    } else {
+                        Some(e.client.clone())
+                    }
+                });
+                if let Some(Some(client)) = allowed {
                     let backend = backend.clone();
                     tokio::spawn(async move {
                         match client.load_preset(slot).await {
@@ -18659,12 +19275,27 @@ async fn run_commands(
             Command::OpenShortcuts => {
                 {
                     let mut browsing = backend.browsing.lock().unwrap();
-                    browsing.show(Pane::HelpDetail(
-                        "Keyboard Shortcuts".to_owned(),
-                        shortcut_rows(),
-                        Whence::Browse,
-                        None,
-                    ));
+                    let already = matches!(
+                        &browsing.pane,
+                        Pane::HelpDetail(title, _, _, _) if title == "Keyboard Shortcuts"
+                    );
+                    if already {
+                        let prev = browsing
+                            .shortcuts_from
+                            .take()
+                            .map(|p| *p)
+                            .unwrap_or(Pane::Browse);
+                        browsing.show(prev);
+                    } else {
+                        let prev = std::mem::take(&mut browsing.pane);
+                        browsing.shortcuts_from = Some(Box::new(prev));
+                        browsing.show(Pane::HelpDetail(
+                            "Keyboard Shortcuts".to_owned(),
+                            shortcut_rows(),
+                            Whence::Shortcuts,
+                            None,
+                        ));
+                    }
                 }
                 backend.publish_pane();
                 continue;
@@ -18678,25 +19309,57 @@ async fn run_commands(
             }
 
             Command::ShortcutSaveQueue => {
-                let selected = *backend.selected.lock().unwrap();
-                let found = {
+                let Some(id) = *backend.selected.lock().unwrap() else {
+                    continue;
+                };
+                let queue_empty = backend
+                    .with_entry(id, |e| {
+                        e.queue
+                            .as_ref()
+                            .is_some_and(|q| q.length == 0 && q.songs.is_empty())
+                    })
+                    .unwrap_or(true);
+                if queue_empty {
+                    say(&backend.ui, "Nothing in the queue to save");
+                    continue;
+                }
+                let save_btn = {
                     let browsing = backend.browsing.lock().unwrap();
                     browsing
                         .queue_screen
                         .as_ref()
-                        .filter(|(owner, _)| Some(*owner) == selected)
+                        .filter(|(owner, _)| *owner == id)
                         .and_then(|(_, screen)| {
-                            screen.buttons.iter().position(|b| {
-                                b.text
-                                    .as_deref()
-                                    .is_some_and(|t| t.to_ascii_lowercase().contains("save"))
+                            screen.buttons.iter().enumerate().find_map(|(i, b)| {
+                                let act = b.action.as_ref()?;
+                                let uri = act.uri.as_deref().unwrap_or_default();
+                                if act.kind == ActionKind::Browse
+                                    && act.result_type.as_deref() == Some("SaveQueueOptions")
+                                {
+                                    Some((i, true))
+                                } else if act.kind == ActionKind::PlayerLink
+                                    && uri.starts_with("/Save")
+                                {
+                                    Some((i, false))
+                                } else {
+                                    None
+                                }
                             })
                         })
                 };
-                if let Some(idx) = found {
-                    let _ = backend.commands.send(Command::QueueButton(idx));
-                } else {
-                    say(&backend.ui, "Nothing in the queue to save");
+                match save_btn {
+                    Some((idx, true)) => {
+                        let _ = backend.commands.send(Command::QueueButton(idx));
+                    }
+                    _ => {
+                        let ui = backend.ui.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui.upgrade() {
+                                ui.set_queue_shown(true);
+                                ui.set_queue_naming(true);
+                            }
+                        });
+                    }
                 }
                 continue;
             }
@@ -18705,6 +19368,17 @@ async fn run_commands(
                 let Some((id, _)) = backend.selection() else {
                     continue;
                 };
+                let known_empty = backend
+                    .with_entry(id, |e| {
+                        e.queue
+                            .as_ref()
+                            .is_some_and(|q| q.length == 0 && q.songs.is_empty())
+                    })
+                    .unwrap_or(false);
+                if known_empty {
+                    say(&backend.ui, "Play queue is already empty");
+                    continue;
+                }
                 let dialog = bluos::dialog::Dialog {
                     title: Some("Clear Play Queue?".to_owned()),
                     body: Some("Remove all tracks from the current Play Queue.".to_owned()),
@@ -18735,11 +19409,13 @@ async fn run_commands(
             Command::PromptAuth(id) => {
                 {
                     let mut browsing = backend.browsing.lock().unwrap();
+                    let failed = browsing.auth_submitted.contains(&id);
                     if !matches!(&browsing.pane, Pane::AuthPrompt(p) if p.device == id) {
                         browsing.show(Pane::AuthPrompt(Box::new(AuthPromptPage {
                             device: id,
                             username: String::new(),
                             password: String::new(),
+                            failed,
                         })));
                     }
                 }
@@ -18748,7 +19424,7 @@ async fn run_commands(
             }
 
             Command::OpenSoviUrl(url) => {
-                let Some((id, _)) = backend.selection() else {
+                let Some((id, selection)) = backend.selection() else {
                     say(&backend.ui, "No player is selected");
                     continue;
                 };
@@ -18769,23 +19445,46 @@ async fn run_commands(
                         return;
                     };
                     match client.resolve_sovi_url(&endpoint, &url).await {
-                        Ok(screen) => {
-                            {
+                        Ok(mut screen) => {
+                            cap_screen_items(&mut screen);
+                            let full_uri = reqwest::Url::parse("http://player.invalid")
+                                .ok()
+                                .and_then(|base| base.join(&endpoint).ok())
+                                .map(|mut parsed| {
+                                    parsed.query_pairs_mut().append_pair("url", &url);
+                                    match parsed.query() {
+                                        Some(q) => format!("{}?{q}", parsed.path()),
+                                        None => parsed.path().to_owned(),
+                                    }
+                                })
+                                .unwrap_or_else(|| endpoint.clone());
+                            let landed = {
                                 let mut browsing = backend.browsing.lock().unwrap();
-                                browsing.device = Some(id);
-                                browsing.show(Pane::Browse);
-                                let page = screen.items().count() as u32;
-                                browsing.trail.push(Crumb {
-                                    uri: endpoint.clone(),
-                                    screen,
-                                    query: None,
-                                    page,
-                                    seen_cursors: std::collections::HashSet::from([endpoint]),
-                                });
-                                browsing.moved_on();
+                                if !backend.still_selected(selection) {
+                                    false
+                                } else {
+                                    if browsing.device != Some(id) {
+                                        browsing.trail.clear();
+                                    }
+                                    browsing.device = Some(id);
+                                    browsing.standing_in = None;
+                                    browsing.show(Pane::Browse);
+                                    let page = screen.items().count() as u32;
+                                    browsing.trail.push(Crumb {
+                                        uri: full_uri.clone(),
+                                        screen,
+                                        query: None,
+                                        page,
+                                        seen_cursors: std::collections::HashSet::from([full_uri]),
+                                    });
+                                    browsing.moved_on();
+                                    true
+                                }
+                            };
+                            if landed {
+                                backend.publish_pane();
+                                backend.walk_browse(id);
                             }
-                            backend.publish_pane();
-                            backend.walk_browse(id);
                         }
                         Err(e) => say(&backend.ui, format!("Could not open link: {e}")),
                     }
@@ -19471,8 +20170,39 @@ async fn run_commands(
                 // Taken, not read: the question is answered either way, and
                 // leaving it up while its action runs would let it be pressed
                 // twice.
-                let taken = backend.browsing.lock().unwrap().dialog.take();
+                let (taken, pending_write) = {
+                    let mut browsing = backend.browsing.lock().unwrap();
+                    (
+                        browsing.dialog.take(),
+                        browsing.pending_setting_write.take(),
+                    )
+                };
                 backend.publish_dialog();
+
+                if let Some((dev, setting, value, page_id)) = pending_write {
+                    if at == 1
+                        && let Some(client) = backend.with_entry(dev, |e| e.client.clone())
+                    {
+                        let mut ticket = backend.write_lane(dev).enter();
+                        let backend = backend.clone();
+                        tokio::spawn(async move {
+                            ticket.wait().await;
+                            match client.write_setting(&setting, &value).await {
+                                Ok(()) => {
+                                    if setting.kind == Kind::Button {
+                                        say(&backend.ui, format!("{}…", setting.label()));
+                                    }
+                                    let _ = backend.commands.send(Command::OpenSettings(
+                                        page_id.clone(),
+                                        Step::Reload(dev, page_id),
+                                    ));
+                                }
+                                Err(e) => say(&backend.ui, format!("{}: {e}", setting.label())),
+                            }
+                        });
+                    }
+                    continue;
+                }
 
                 let Some((id, dialog)) = taken else {
                     continue;
@@ -19493,9 +20223,21 @@ async fn run_commands(
                 let Some(action) = action else {
                     continue;
                 };
-                // Off the loop, like everything else that talks to a player.
-                let backend = backend.clone();
-                tokio::spawn(run_action(backend, id, action, Arrive::Deeper));
+                // Clearing the queue does not bump `pid`, so serialize on the
+                // player's write lane and refresh the queue explicitly.
+                if action.uri.as_deref() == Some("/Clear") {
+                    let mut ticket = backend.write_lane(id).enter();
+                    let backend = backend.clone();
+                    tokio::spawn(async move {
+                        ticket.wait().await;
+                        run_action_on_lane(backend.clone(), id, action, Arrive::Deeper).await;
+                        fetch_queue(backend, id).await;
+                    });
+                } else {
+                    // Off the loop, like everything else that talks to a player.
+                    let backend = backend.clone();
+                    tokio::spawn(run_action(backend, id, action, Arrive::Deeper));
+                }
                 continue;
             }
 
@@ -19560,16 +20302,19 @@ async fn run_commands(
                         backend.forget_settings_redraw();
                     }
                 };
-                let (id, selection) = match &step {
+                let (id, selection, root_for_opening) = match &step {
                     Step::Root => {
                         let Some((selected, selection)) = backend.selection() else {
                             give_up();
                             continue;
                         };
-                        (selected, Some(selection))
+                        (selected, Some(selection), None)
                     }
-                    Step::RootFor(owner) => (*owner, None),
-                    Step::Deeper(owner) | Step::Reload(owner, _) => (*owner, None),
+                    Step::RootFor(owner) => {
+                        let opening = backend.openings.fetch_add(1, Ordering::AcqRel) + 1;
+                        (*owner, None, Some(opening))
+                    }
+                    Step::Deeper(owner) | Step::Reload(owner, _) => (*owner, None, None),
                 };
                 let Some(client) = backend.with_entry(id, |e| e.client.clone()) else {
                     give_up();
@@ -19648,6 +20393,13 @@ async fn run_commands(
                                 // the reason on `Backend::still_selected`.
                                 (_, Step::Root)
                                     if selection.is_some_and(|s| !backend.still_selected(s)) =>
+                                {
+                                    return;
+                                }
+                                (_, Step::RootFor(_))
+                                    if root_for_opening.is_some_and(|o| {
+                                        backend.openings.load(Ordering::Acquire) != o
+                                    }) =>
                                 {
                                     return;
                                 }
@@ -19941,26 +20693,40 @@ async fn run_commands(
             Command::SettingEdit(index, edit)
                 if matches!(backend.browsing.lock().unwrap().pane, Pane::EditPreset(_)) =>
             {
-                let submit = {
+                let (submit, republish) = {
                     let mut browsing = backend.browsing.lock().unwrap();
                     let Pane::EditPreset(page) = &mut browsing.pane else {
                         continue;
                     };
                     match (index, edit) {
-                        // Row 0: Name — pressing Enter immediately commits,
-                        // keeping single-step rename ergonomic.
-                        (0, Edit::Text(name)) => {
+                        // Row 0: Name — pressing Enter commits if Source URL is
+                        // present; live typing arrives via SettingDraft so it
+                        // is never lost when toggling controls or pressing Save.
+                        (0, Edit::Text(name) | Edit::Submit(name)) => {
                             page.preset.name = name.trim().to_owned();
-                            Some((
-                                page.device,
-                                page.slot,
-                                page.original_slot,
-                                page.preset.clone(),
-                            ))
+                            if page
+                                .preset
+                                .url
+                                .as_deref()
+                                .is_some_and(|u| !u.trim().is_empty())
+                            {
+                                (
+                                    Some((
+                                        page.device,
+                                        page.slot,
+                                        page.original_slot,
+                                        page.preset.clone(),
+                                    )),
+                                    false,
+                                )
+                            } else {
+                                say(&backend.ui, "Enter a Source URL before saving");
+                                (None, false)
+                            }
                         }
                         (1, Edit::Choose(choice)) => {
                             page.slot = (choice as u32 + 1).clamp(1, 40);
-                            None
+                            (None, true)
                         }
                         (2, Edit::Toggle) => {
                             page.preset.volume = if page.preset.volume.is_some() {
@@ -19968,28 +20734,52 @@ async fn run_commands(
                             } else {
                                 Some(25)
                             };
-                            None
+                            (None, true)
                         }
                         (3, Edit::Number(v)) => {
                             page.preset.volume = Some(v.round().clamp(0.0, 100.0) as u8);
-                            None
+                            (None, true)
                         }
                         (4, Edit::Toggle) => {
                             let next = page.preset.shuffle != Some(true);
                             page.preset.shuffle = Some(next);
-                            None
+                            (None, true)
                         }
                         (5, Edit::Text(url)) => {
+                            let was_empty = page
+                                .preset
+                                .url
+                                .as_deref()
+                                .is_none_or(|u| u.trim().is_empty());
                             let trimmed = url.trim();
                             page.preset.url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                            None
+                            let now_empty = page.preset.url.is_none();
+                            (None, was_empty != now_empty)
                         }
-                        _ => None,
+                        (5, Edit::Submit(url)) => {
+                            let trimmed = url.trim();
+                            page.preset.url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                            if page.preset.url.is_some() {
+                                (
+                                    Some((
+                                        page.device,
+                                        page.slot,
+                                        page.original_slot,
+                                        page.preset.clone(),
+                                    )),
+                                    false,
+                                )
+                            } else {
+                                say(&backend.ui, "Enter a Source URL before saving");
+                                (None, false)
+                            }
+                        }
+                        _ => (None, false),
                     }
                 };
                 if let Some((id, slot, orig, preset)) = submit {
                     commit_preset_edit(&backend, id, slot, orig, preset);
-                } else {
+                } else if republish {
                     backend.publish_edit_preset();
                 }
                 continue;
@@ -20049,24 +20839,64 @@ async fn run_commands(
             }
 
             Command::OpenCustomInstall => {
-                backend
-                    .browsing
-                    .lock()
-                    .unwrap()
-                    .show(Pane::CustomInstall(Box::default()));
+                {
+                    let mut browsing = backend.browsing.lock().unwrap();
+                    let from = if matches!(browsing.pane, Pane::Settings(..)) {
+                        Some(Box::new(std::mem::take(&mut browsing.pane)))
+                    } else {
+                        None
+                    };
+                    browsing.show(Pane::CustomInstall(Box::new(
+                        custom_install::CustomInstallPage {
+                            from,
+                            ..Default::default()
+                        },
+                    )));
+                }
                 backend.publish_pane();
                 continue;
             }
 
             Command::ReloadArtwork => {
-                backend.artwork.clear_all();
-                // Force browse/queue memos to redraw covers from scratch.
-                backend.sent_browse.store(0, Ordering::Relaxed);
-                backend.sent_queue.store(0, Ordering::Relaxed);
-                backend.publish();
-                backend.publish_browse();
-                backend.publish_queue();
+                let backend = backend.clone();
                 say(&backend.ui, "Artwork cache cleared — reloading covers");
+                tokio::spawn(async move {
+                    // Delete disk cache BEFORE restarting artwork walks so
+                    // players/CDNs are fetched fresh rather than hitting stale files.
+                    backend.artwork.clear_all_async().await;
+                    let ids: Vec<DeviceId> = {
+                        let mut guard = backend.registry.lock().unwrap();
+                        guard
+                            .iter_mut()
+                            .map(|(id, e)| {
+                                e.card_cover = None;
+                                e.card_cover_url = None;
+                                *id
+                            })
+                            .collect()
+                    };
+                    backend.sent_players.store(0, Ordering::Relaxed);
+                    backend.sent_browse.store(0, Ordering::Relaxed);
+                    backend.sent_queue.store(0, Ordering::Relaxed);
+                    backend.sent_items.lock().unwrap().clear();
+                    backend.publish();
+                    backend.publish_transport();
+                    backend.publish_browse();
+                    backend.publish_queue();
+                    for id in ids {
+                        tokio::spawn(load_card_cover(
+                            backend.clone(),
+                            id,
+                            #[cfg(target_os = "linux")]
+                            None,
+                        ));
+                    }
+                    if let Some(sel) = *backend.selected.lock().unwrap() {
+                        tokio::spawn(load_cover(backend.clone(), sel));
+                        backend.walk_browse(sel);
+                        backend.walk_queue(sel, Walk::Whole);
+                    }
+                });
                 continue;
             }
 
@@ -20090,12 +20920,116 @@ async fn run_commands(
             }
 
             Command::OpenZones => {
-                backend
-                    .browsing
-                    .lock()
-                    .unwrap()
-                    .show(Pane::Zones(Box::default()));
+                {
+                    let mut browsing = backend.browsing.lock().unwrap();
+                    let from = if matches!(browsing.pane, Pane::Settings(..)) {
+                        Some(Box::new(std::mem::take(&mut browsing.pane)))
+                    } else {
+                        None
+                    };
+                    let mut zp = zones::ZonesPage::new();
+                    zp.from = from;
+                    browsing.show(Pane::Zones(Box::new(zp)));
+                }
                 backend.publish_pane();
+                continue;
+            }
+
+            Command::ZoneCreateFinished {
+                master,
+                open_trim_after,
+                ok,
+            } => {
+                if ok {
+                    let fg = if open_trim_after {
+                        let players = backend.player_snapshots();
+                        zones::collect_fixed_groups(&players)
+                            .into_iter()
+                            .find(|g| g.master_id == master)
+                    } else {
+                        None
+                    };
+                    if let Some(fg) = fg {
+                        let has_slaves = fg.members.iter().any(|m| !m.is_master);
+                        spawn_fetch_zone_trims(&backend, &fg);
+                        {
+                            let mut browsing = backend.browsing.lock().unwrap();
+                            if let Pane::Zones(page) = &mut browsing.pane {
+                                page.reset_wizard();
+                                page.editing = Some(fg);
+                                page.loading_trims = has_slaves;
+                                page.step = zones::ZonesStep::EditFixedGroup;
+                            }
+                        }
+                    } else {
+                        let mut browsing = backend.browsing.lock().unwrap();
+                        if let Pane::Zones(page) = &mut browsing.pane {
+                            page.reset_wizard();
+                        }
+                    }
+                } else {
+                    let mut browsing = backend.browsing.lock().unwrap();
+                    if let Pane::Zones(page) = &mut browsing.pane {
+                        page.creating = false;
+                    }
+                }
+                backend.publish_zones();
+                continue;
+            }
+
+            Command::ZonePinkNoiseExpired { master, generation } => {
+                let updated = {
+                    let mut browsing = backend.browsing.lock().unwrap();
+                    if browsing.zone_noise_gen == generation
+                        && let Pane::Zones(page) = &mut browsing.pane
+                        && page.editing.as_ref().is_some_and(|e| e.master_id == master)
+                        && !page.test_channels.is_empty()
+                    {
+                        page.test_channels.clear();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if updated {
+                    backend.publish_zones();
+                }
+                continue;
+            }
+
+            Command::UploadSettingFinished {
+                device,
+                page_id,
+                ok,
+            } => {
+                let restored = {
+                    let mut browsing = backend.browsing.lock().unwrap();
+                    if let Pane::UploadSetting(page) = &mut browsing.pane
+                        && page.device == device
+                    {
+                        if ok {
+                            let next = page.from.take().map(|p| *p).unwrap_or(Pane::Browse);
+                            browsing.show(next);
+                            true
+                        } else {
+                            page.uploading = false;
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if ok {
+                    backend.publish_pane();
+                    if restored {
+                        let _ = backend.commands.send(Command::OpenSettings(
+                            page_id.clone(),
+                            Step::Reload(device, page_id),
+                        ));
+                    }
+                } else {
+                    backend.publish_upload_setting();
+                }
                 continue;
             }
 
@@ -20105,6 +21039,7 @@ async fn run_commands(
                     if let Pane::Zones(page) = &mut browsing.pane
                         && page.editing.as_ref().is_some_and(|e| e.master_id == master)
                     {
+                        page.loading_trims = false;
                         page.trims = trims;
                         true
                     } else {
@@ -20208,9 +21143,16 @@ async fn run_commands(
                         && page.device == device
                     {
                         page.loading_bt = false;
+                        page.bt_busy = false;
                         match bt {
-                            Ok(list) => page.bluetooth = Some(list),
-                            Err(e) => err_msg = Some(e),
+                            Ok(list) => {
+                                page.bluetooth = Some(list);
+                                page.bt_error = None;
+                            }
+                            Err(e) => {
+                                page.bt_error = Some(e.clone());
+                                err_msg = Some(e);
+                            }
                         }
                         true
                     } else {
@@ -20490,11 +21432,14 @@ async fn run_commands(
                     Some(Chosen::Upload(setting)) => {
                         {
                             let mut browsing = backend.browsing.lock().unwrap();
+                            let prev = std::mem::take(&mut browsing.pane);
                             browsing.show(Pane::UploadSetting(Box::new(UploadSettingPage {
                                 device: id,
                                 page_id: page.page_id.clone(),
                                 setting: *setting,
                                 path: String::new(),
+                                uploading: false,
+                                from: Some(Box::new(prev)),
                             })));
                         }
                         backend.publish_pane();
@@ -20544,6 +21489,41 @@ async fn run_commands(
                         });
                     }
                     Some(Chosen::Write(setting, value)) => {
+                        if let Some(confirm) = setting.confirm_action.clone() {
+                            let dialog = bluos::dialog::Dialog {
+                                title: Some(
+                                    confirm
+                                        .title
+                                        .unwrap_or_else(|| format!("{}?", setting.label())),
+                                ),
+                                body: confirm.text,
+                                choices: vec![
+                                    bluos::dialog::Choice {
+                                        text: confirm
+                                            .negative
+                                            .unwrap_or_else(|| "Cancel".to_owned()),
+                                        color: None,
+                                        action: None,
+                                    },
+                                    bluos::dialog::Choice {
+                                        text: confirm
+                                            .positive
+                                            .unwrap_or_else(|| "Confirm".to_owned()),
+                                        color: Some("#FF3B30".to_owned()),
+                                        action: None,
+                                    },
+                                ],
+                                close: None,
+                            };
+                            {
+                                let mut browsing = backend.browsing.lock().unwrap();
+                                browsing.pending_setting_write =
+                                    Some((id, *setting, value, page.page_id.clone()));
+                                browsing.dialog = Some((id, dialog));
+                            }
+                            backend.publish_dialog();
+                            continue;
+                        }
                         // Off the loop and in order, for the reason on
                         // `SettingEdit`.
                         let mut ticket = backend.write_lane(id).enter();
@@ -20923,9 +21903,10 @@ async fn run_commands(
                 // their state in the model, and after a toggle the model is
                 // the only thing that knows what the new state is.
                 let keystroke = matches!(edit, Edit::Text(_));
+                let submitted = matches!(edit, Edit::Submit(_));
 
                 let value = match edit {
-                    Edit::Text(text) => Some(text),
+                    Edit::Text(text) | Edit::Submit(text) => Some(text),
                     Edit::Choose(n) => field.choices.get(n).map(|c| c.value.clone()),
                     Edit::Toggle => Some(
                         match page.values.get(&field.name).map(String::as_str) {
@@ -20939,8 +21920,15 @@ async fn run_commands(
                 if let Some(value) = value {
                     page.values.insert(field.name.clone(), value);
                 }
+                let single_submit = if submitted && page.form.submits.len() == 1 {
+                    Some(usize::from(!page.note.is_empty()) + page.form.fields.len())
+                } else {
+                    None
+                };
                 drop(browsing);
-                if !keystroke {
+                if let Some(btn_idx) = single_submit {
+                    let _ = backend.commands.send(Command::FormPress(btn_idx));
+                } else if !keystroke && !submitted {
                     backend.publish_form();
                 }
                 continue;
@@ -21093,6 +22081,12 @@ async fn run_commands(
 
             Command::SettingDraft(index, text) => {
                 let mut browsing = backend.browsing.lock().unwrap();
+                if let Pane::EditPreset(page) = &mut browsing.pane {
+                    if index == 0 {
+                        page.preset.name = text;
+                    }
+                    continue;
+                }
                 let Some((owner, page_id, setting)) =
                     browsing.pane.settings_owned().and_then(|(owner, page)| {
                         setting_at(page, index)
@@ -21119,7 +22113,7 @@ async fn run_commands(
                 // text row like any other, but there is no setting behind it
                 // to write — the name is the whole request.
                 if matches!(backend.browsing.lock().unwrap().pane, Pane::Playlists(_)) {
-                    if let Edit::Text(name) = edit {
+                    if let Edit::Text(name) | Edit::Submit(name) = edit {
                         let _ = backend.commands.send(Command::PlaylistNamed(name));
                     }
                     continue;
@@ -21161,7 +22155,7 @@ async fn run_commands(
                     continue;
                 }
 
-                let claims = !matches!(edit, Edit::Text(_));
+                let claims = !matches!(edit, Edit::Text(_) | Edit::Submit(_));
 
                 let value = match edit {
                     Edit::Toggle => setting.toggled(),
@@ -21197,7 +22191,7 @@ async fn run_commands(
                             _ => format!("{},{}", low.round() as i64, high.round() as i64),
                         }
                     }),
-                    Edit::Text(text) => Some(text),
+                    Edit::Text(text) | Edit::Submit(text) => Some(text),
                 };
                 let Some(value) = value else { continue };
 
@@ -21525,6 +22519,7 @@ async fn run_commands(
                         },
                     );
                     backend.publish_queue();
+                    backend.publish_mode_indicator();
                 }
                 if let Some(action) = action {
                     // In line with the edits: Clear overtaking a remove, or a
@@ -21780,7 +22775,7 @@ async fn run_commands(
                 continue;
             }
 
-            Command::NowPlayingMenu => {
+            Command::NowPlayingMenu(y, right) => {
                 let Some((id, selection)) = backend.selection() else {
                     continue;
                 };
@@ -21800,11 +22795,14 @@ async fn run_commands(
                 tokio::spawn(async move {
                     match client.screen(&uri).await {
                         Ok(menu) => {
+                            if !backend.still_selected(selection) {
+                                return;
+                            }
                             let ui = backend.ui.clone();
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(ui) = ui.upgrade() {
-                                    ui.set_queue_menu_y(84.0);
-                                    ui.set_queue_menu_right(360.0);
+                                    ui.set_queue_menu_y(y);
+                                    ui.set_queue_menu_right(right);
                                 }
                             });
                             put_up_menu(&backend, id, selection, menu);
@@ -21853,7 +22851,7 @@ async fn run_commands(
                         browsing.queue_building = false;
                         Some(bluos::Action {
                             kind: ActionKind::PlayerLink,
-                            uri: Some("/ui/action?CBQ=true".to_owned()),
+                            uri: Some("/ui/action?CBQ=false".to_owned()),
                             ..Default::default()
                         })
                     } else {
@@ -21862,6 +22860,7 @@ async fn run_commands(
                 };
                 backend.publish_queue();
                 backend.publish_transport();
+                backend.publish_mode_indicator();
                 if let Some(action) = action {
                     let backend = backend.clone();
                     tokio::spawn(async move {
@@ -24879,7 +25878,15 @@ mod tests {
                 .match_predicate(move |e| e.accessible_label().is_some_and(|l| l == label))
                 .find_all()
         };
-        let forget = || labelled("Forget this player".to_owned());
+        let forget = || {
+            i_slint_backend_testing::ElementQuery::from_root(ui)
+                .match_descendants()
+                .match_predicate(|e| {
+                    e.accessible_label()
+                        .is_some_and(|l| l.starts_with("Forget "))
+                })
+                .find_all()
+        };
         // A press and a release at one place in the window, hit-tested by the
         // window as a pointer is.
         let click = |position: slint::LogicalPosition| {
@@ -28314,6 +29321,7 @@ mod selection_tests {
             sent_transport: Arc::new(AtomicU64::new(0)),
             sent_track_actions: Arc::new(AtomicU64::new(0)),
             sent_queue: Arc::new(AtomicU64::new(0)),
+            sent_mode_indicator: Arc::new(AtomicU64::new(0)),
             queue_art: Arc::default(),
             sent_players: Arc::new(AtomicU64::new(0)),
             player_publication: Arc::default(),
@@ -28923,7 +29931,17 @@ mod selection_tests {
 
     /// The pane with no screen, and `notice` in its place.
     fn bare_pane(notice: Option<(String, String, Option<Glyph>)>) -> u64 {
-        browse_fingerprint(&[], &[], &[], notice.as_ref(), None, "Browse", false, None)
+        browse_fingerprint(
+            &[],
+            &[],
+            &[],
+            notice.as_ref(),
+            None,
+            "Browse",
+            false,
+            None,
+            &[],
+        )
     }
 
     /// The pane standing in for `id`, as its row reads now.
@@ -38679,6 +39697,129 @@ mod selection_tests {
         })
         .await;
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn final_polish_ux_flows_work_end_to_end() {
+        let (backend, first, _second) = two_players().await;
+        first.serve("/SetPreset", "<presets prid=\"4\"/>");
+        first.serve("/ui/action", "<ok/>");
+        choose(&backend, &first).await;
+
+        // 1. GoHome exits Settings/Help back to Browse.
+        backend.browsing.lock().unwrap().pane = Pane::Help;
+        let _ = backend.commands.send(Command::GoHome);
+        until("GoHome returns to Browse", || {
+            matches!(backend.browsing.lock().unwrap().pane, Pane::Browse)
+        })
+        .await;
+
+        // 2. OpenShortcuts toggles open and closes back to the prior pane.
+        let _ = backend.commands.send(Command::OpenShortcuts);
+        until("shortcuts opened", || {
+            matches!(
+                &backend.browsing.lock().unwrap().pane,
+                Pane::HelpDetail(title, _, Whence::Shortcuts, _) if title == "Keyboard Shortcuts"
+            )
+        })
+        .await;
+        let _ = backend.commands.send(Command::OpenShortcuts);
+        until("shortcuts toggled closed", || {
+            matches!(backend.browsing.lock().unwrap().pane, Pane::Browse)
+        })
+        .await;
+
+        // 3. EditPreset live draft survives toggling another row and saves cleanly.
+        let edit = bluos::Action {
+            kind: ActionKind::DeepLink,
+            uri: Some(
+                "/edit-preset/3?id=3&image=&name=Groove+Salad\
+                 &url=http%3A%2F%2Fice1.somafm.com%2Fgroovesalad-128-mp3"
+                    .to_owned(),
+            ),
+            ..Default::default()
+        };
+        run_action(backend.clone(), first.id(), edit, Arrive::Deeper).await;
+        let _ = backend
+            .commands
+            .send(Command::SettingDraft(0, "Jazz Live".to_owned()));
+        let _ = backend.commands.send(Command::SettingEdit(4, Edit::Toggle));
+        until("preset draft and shuffle stored", || {
+            matches!(
+                &backend.browsing.lock().unwrap().pane,
+                Pane::EditPreset(p) if p.preset.name == "Jazz Live" && p.preset.shuffle == Some(true)
+            )
+        })
+        .await;
+        let _ = backend.commands.send(Command::SettingAction(6));
+        until("preset saved with drafted name", || {
+            first.asked().iter().any(|u| {
+                u.starts_with("/SetPreset?") && u.contains("name=Jazz") && u.contains("shuffle=1")
+            })
+        })
+        .await;
+
+        // 4. OpenCustomInstall from Settings returns to Settings on BrowseBack.
+        {
+            let mut b = backend.browsing.lock().unwrap();
+            let page = bluos::settings::parse("<settings/>", "http://127.0.0.1").unwrap();
+            b.pane = Pane::Settings(first.id(), vec![page]);
+        }
+        let _ = backend.commands.send(Command::OpenCustomInstall);
+        until("custom install opened", || {
+            matches!(
+                backend.browsing.lock().unwrap().pane,
+                Pane::CustomInstall(_)
+            )
+        })
+        .await;
+        let _ = backend.commands.send(Command::BrowseBack);
+        until("custom install returns to settings", || {
+            matches!(backend.browsing.lock().unwrap().pane, Pane::Settings(..))
+        })
+        .await;
+
+        // 5. ModeIndicatorPress exits Queue Builder Mode via CBQ=false.
+        backend.browsing.lock().unwrap().queue_building = true;
+        let _ = backend.commands.send(Command::ModeIndicatorPress);
+        until("CBQ=false sent", || {
+            first.asked().iter().any(|u| u == "/ui/action?CBQ=false")
+        })
+        .await;
+        assert!(!backend.browsing.lock().unwrap().queue_building);
+
+        // 6. SortMenu before SelectorMenu keeps SelectorMenu in selector and puts SortMenu in screen_actions.
+        let screen_xml = r#"<screen screenTitle="Albums">
+            <sortMenu replaceScreen="true">
+                <item text="A-Z"><action type="player-link" URI="/ui/Albums?sort=az"/></item>
+                <item text="Newest"><action type="player-link" URI="/ui/Albums?sort=new"/></item>
+            </sortMenu>
+            <selectorMenu>
+                <item text="Library" selected="true"><action type="player-link" URI="/ui/Albums?s=lib"/></item>
+                <item text="Qobuz"><action type="player-link" URI="/ui/Albums?s=qobuz"/></item>
+            </selectorMenu>
+        </screen>"#;
+        let screen = bluos::screen::parse(screen_xml).unwrap();
+        {
+            let mut b = backend.browsing.lock().unwrap();
+            b.device = Some(first.id());
+            b.pane = Pane::Browse;
+            b.trail.clear();
+            b.trail.push(Crumb {
+                uri: "/ui/Albums".to_owned(),
+                screen,
+                query: None,
+                page: 0,
+                seen_cursors: std::collections::HashSet::new(),
+            });
+        }
+        backend.publish_browse();
+        let b = backend.browsing.lock().unwrap();
+        assert_eq!(
+            b.screen_actions.len(),
+            2,
+            "SortMenu options routed to screen_actions even when preceding SelectorMenu"
+        );
+    }
 }
 
 /// Cover walks: what an older one does once a newer one has taken over the
@@ -41899,6 +43040,7 @@ mod thumbnail_tests {
             "Browse",
             false,
             None,
+            &[],
         );
         assert_eq!(
             backend.sent_browse.load(Ordering::Relaxed),

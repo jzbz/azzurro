@@ -25,6 +25,7 @@ pub(crate) enum CustomInstallAction {
 pub(crate) struct CustomInstallPage {
     pub sort: RoomSort,
     pub actions: Vec<CustomInstallAction>,
+    pub from: Option<Box<crate::Pane>>,
 }
 
 pub(crate) fn build_custom_install_view(

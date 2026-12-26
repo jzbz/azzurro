@@ -5,7 +5,9 @@
 //! temporary `.flac.part` file before atomically renaming into place so a
 //! BluOS player indexing the share never reads a half-written FLAC.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Return the sibling `.flac` path for a `.dsf` or `.dff` file, or `None` if
 /// `path` is not a DSD file or is hidden (leading dot).
@@ -64,21 +66,36 @@ pub(crate) fn pending_dsd_files(root: &Path) -> Vec<PathBuf> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConvertOutcome {
-    Converted(usize),
+    Converted {
+        converted: usize,
+        failed: Vec<(PathBuf, Option<SystemTime>, String)>,
+    },
     NoFfmpeg,
-    Failed(String),
 }
 
 /// Convert all pending DSD files under `root` to 88.2 kHz / 24-bit stereo FLAC
-/// using `ffmpeg`. Runs blocking I/O and should be called on a blocking thread.
+/// using `ffmpeg`, skipping files already recorded in `skip` at the same
+/// modification time so a broken file is not retried endlessly. Continuing past
+/// an individual failure ensures healthy files in the same folder still convert.
 #[cfg_attr(test, allow(dead_code))]
-pub(crate) fn convert_pending(root: &Path) -> ConvertOutcome {
+pub(crate) fn convert_pending(
+    root: &Path,
+    skip: &HashSet<(PathBuf, Option<SystemTime>)>,
+) -> ConvertOutcome {
     let pending = pending_dsd_files(root);
     if pending.is_empty() {
-        return ConvertOutcome::Converted(0);
+        return ConvertOutcome::Converted {
+            converted: 0,
+            failed: Vec::new(),
+        };
     }
     let mut converted = 0usize;
+    let mut failed = Vec::new();
     for src in pending {
+        let mtime = std::fs::metadata(&src).and_then(|m| m.modified()).ok();
+        if skip.contains(&(src.clone(), mtime)) {
+            continue;
+        }
         let Some(dest) = flac_target(&src) else {
             continue;
         };
@@ -115,18 +132,21 @@ pub(crate) fn convert_pending(root: &Path) -> ConvertOutcome {
             Ok(s) if s.success() => {
                 if let Err(e) = std::fs::rename(&tmp, &dest) {
                     let _ = std::fs::remove_file(&tmp);
-                    return ConvertOutcome::Failed(format!(
-                        "could not finalize {}: {e}",
-                        dest.display()
+                    failed.push((
+                        src,
+                        mtime,
+                        format!("could not finalize {}: {e}", dest.display()),
                     ));
+                } else {
+                    converted += 1;
                 }
-                converted += 1;
             }
             Ok(s) => {
                 let _ = std::fs::remove_file(&tmp);
-                return ConvertOutcome::Failed(format!(
-                    "ffmpeg exited with {s} on {}",
-                    src.display()
+                failed.push((
+                    src.clone(),
+                    mtime,
+                    format!("ffmpeg exited with {s} on {}", src.display()),
                 ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -134,11 +154,11 @@ pub(crate) fn convert_pending(root: &Path) -> ConvertOutcome {
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
-                return ConvertOutcome::Failed(format!("ffmpeg failed: {e}"));
+                failed.push((src, mtime, format!("ffmpeg failed: {e}")));
             }
         }
     }
-    ConvertOutcome::Converted(converted)
+    ConvertOutcome::Converted { converted, failed }
 }
 
 #[cfg(test)]

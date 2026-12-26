@@ -74,6 +74,9 @@ export global Theme {
     // Ink. Three weights: what you read, what you glance at, and what is only
     // there to be found when looked for.
     out property <brush> text: dark ? #f0f5fa : #101822;
+    // Ink laid over a dark translucent scrim (hover play/menu discs over cover
+    // art). Fixed light ink in both themes so icons stay legible in light mode.
+    out property <brush> on-scrim: #f0f5fa;
     out property <brush> dim: dark ? #9eb0c2 : #526375;
     // The third weight of ink. Lifted from #5d6673: it was carrying real
     // content on about thirty call sites — durations, quality badges, the
@@ -91,7 +94,17 @@ export global Theme {
     out property <brush> play-grad: dark
         ? @linear-gradient(180deg, #57ccfa 0%, #24a8e8 100%)
         : @linear-gradient(180deg, #1888c4 0%, #056599 100%);
+    out property <brush> play-grad-hover: dark
+        ? @linear-gradient(180deg, #74d6fc 0%, #38b8f0 100%)
+        : @linear-gradient(180deg, #1d96d6 0%, #0774ad 100%);
+    out property <brush> play-grad-pressed: dark
+        ? @linear-gradient(180deg, #3cbcf2 0%, #1d96d4 100%)
+        : @linear-gradient(180deg, #1074ab 0%, #045480 100%);
     out property <color> play-glow: dark ? #38bdf859 : #0673ad40;
+    // Unified shadows across lifted rows, cards, floating docks, popovers, and
+    // modals so light mode never inherits heavy dark-mode shadows.
+    out property <color> shadow: dark ? #00000059 : #0f172a1c;
+    out property <color> shadow-strong: dark ? #0000008c : #0f172a2e;
 
     // Spacing, on a 4px grid. Named for what they separate rather than by
     // size, so a change of mind is one edit here.
@@ -111,8 +124,8 @@ export global Theme {
     // these, so a list of one player reserved a third of a card of empty space
     // under it. Anything added to `DeviceCard` has to be added here too; the
     // card is what these describe, not the other way round.
-    out property <length> player-card: 96px;
-    out property <length> player-card-badged: 130px;
+    out property <length> player-card: 100px;
+    out property <length> player-card-badged: 134px;
 
     // Motion, as three durations with a rule each. The app had thirty-odd
     // animations and twenty-one of them were the same hover fade, so what
@@ -244,6 +257,14 @@ export global Icons {
     out property <image> power: @image-url("icons/power.svg");
     out property <image> brightness: @image-url("icons/sun.svg");
     out property <image> reset: @image-url("icons/rotate-ccw.svg");
+    out property <image> forward-step: @image-url("icons/rotate-cw.svg");
+    out property <image> locate: @image-url("icons/locate-fixed.svg");
+    out property <image> swap: @image-url("icons/arrow-right-left.svg");
+    out property <image> grid: @image-url("icons/layout-grid.svg");
+    out property <image> list: @image-url("icons/list.svg");
+    out property <image> keyboard: @image-url("icons/keyboard.svg");
+    out property <image> upload: @image-url("icons/upload.svg");
+    out property <image> check: @image-url("icons/check.svg");
     out property <image> server: @image-url("icons/server.svg");
     out property <image> tone: @image-url("icons/audio-waveform.svg");
     // What is making the sound right now. Deliberately not `play`: that glyph

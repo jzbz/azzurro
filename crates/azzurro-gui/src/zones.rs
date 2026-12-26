@@ -42,6 +42,7 @@ pub(crate) struct FixedGroupSnapshot {
     pub(crate) lr_swap_url: Option<String>,
     pub(crate) lr_test_url: Option<String>,
     pub(crate) master_volume: i32,
+    pub(crate) master_fixed_volume: bool,
     /// `(member_id, display_label, channel_mode, is_master)`
     pub(crate) members: Vec<FixedGroupMember>,
 }
@@ -109,6 +110,7 @@ pub(crate) enum ZoneAction {
         target: DeviceId,
     },
     StartPairSecondary(DeviceId),
+    RefreshUnpaired(DeviceId),
     SelectUnpairedSlave(usize),
     CommitPairSecondary {
         primary: DeviceId,
@@ -122,17 +124,23 @@ pub(crate) struct ZonesPage {
     pub(crate) step: ZonesStep,
     pub(crate) kind: Option<FixedGroupKind>,
     pub(crate) selected: Vec<DeviceId>,
+    pub(crate) last_selection_for_name: Vec<DeviceId>,
     pub(crate) name: String,
+    pub(crate) name_edited: bool,
     pub(crate) master: Option<DeviceId>,
     pub(crate) rear_probe: Option<DeviceId>,
+    pub(crate) playing_rear_noise: bool,
     pub(crate) channels: BTreeMap<DeviceId, ChannelMode>,
     pub(crate) distances: BTreeMap<DeviceId, f32>,
     pub(crate) editing: Option<FixedGroupSnapshot>,
     pub(crate) trims: BTreeMap<DeviceId, SlaveVolume>,
+    pub(crate) loading_trims: bool,
+    pub(crate) creating: bool,
     pub(crate) test_channels: BTreeSet<DeviceId>,
     pub(crate) confirming_remove: bool,
     pub(crate) pairing_sub: Option<DeviceId>,
     pub(crate) secondary: Option<SecondaryPairing>,
+    pub(crate) from: Option<Box<crate::Pane>>,
     pub(crate) actions: Vec<ZoneAction>,
 }
 
@@ -148,17 +156,23 @@ impl ZonesPage {
             step: ZonesStep::List,
             kind: None,
             selected: Vec::new(),
+            last_selection_for_name: Vec::new(),
             name: String::new(),
+            name_edited: false,
             master: None,
             rear_probe: None,
+            playing_rear_noise: false,
             channels: BTreeMap::new(),
             distances: BTreeMap::new(),
             editing: None,
             trims: BTreeMap::new(),
+            loading_trims: false,
+            creating: false,
             test_channels: BTreeSet::new(),
             confirming_remove: false,
             pairing_sub: None,
             secondary: None,
+            from: None,
             actions: Vec::new(),
         }
     }
@@ -167,13 +181,18 @@ impl ZonesPage {
         self.step = ZonesStep::List;
         self.kind = None;
         self.selected.clear();
+        self.last_selection_for_name.clear();
         self.name.clear();
+        self.name_edited = false;
         self.master = None;
         self.rear_probe = None;
+        self.playing_rear_noise = false;
         self.channels.clear();
         self.distances.clear();
         self.editing = None;
         self.trims.clear();
+        self.loading_trims = false;
+        self.creating = false;
         self.test_channels.clear();
         self.confirming_remove = false;
         self.pairing_sub = None;
@@ -185,7 +204,7 @@ impl ZonesPage {
     pub(crate) fn active_sound_device(&self) -> Option<DeviceId> {
         match self.step {
             ZonesStep::StereoOrigin => self.master,
-            ZonesStep::SurroundRearOrigin => self.rear_probe,
+            ZonesStep::SurroundRearOrigin if self.playing_rear_noise => self.rear_probe,
             ZonesStep::EditFixedGroup if !self.test_channels.is_empty() => {
                 self.editing.as_ref().map(|e| e.master_id)
             }
@@ -263,6 +282,7 @@ pub(crate) fn collect_fixed_groups(players: &[PlayerSnapshot]) -> Vec<FixedGroup
             lr_swap_url: sync.lr_swap.as_ref().and_then(|l| l.url.clone()),
             lr_test_url: sync.lr_swap.as_ref().and_then(|l| l.test_sound.clone()),
             master_volume: p.volume,
+            master_fixed_volume: sync.is_fixed_volume(),
             members,
         });
     }
@@ -333,7 +353,12 @@ pub(crate) fn build_zones_view(
                         SettingData {
                             label: fg.name.clone(),
                             detail: format!("{} · {}", fg.kind.label(), names.join(" + ")),
-                            glyph: Some(Glyph::Speaker),
+                            glyph: Some(match fg.kind {
+                                FixedGroupKind::Surround => Glyph::Tv,
+                                FixedGroupKind::Stereo | FixedGroupKind::MultiPlayer => {
+                                    Glyph::Grouped
+                                }
+                            }),
                             control: "link",
                             available: true,
                             ..SettingData::blank()
@@ -380,7 +405,7 @@ pub(crate) fn build_zones_view(
                     } else {
                         "Needs two ungrouped speakers that support Left/Right pairing".to_owned()
                     },
-                    glyph: Some(Glyph::Speaker),
+                    glyph: Some(Glyph::Group),
                     control: "link",
                     available: can_stereo,
                     ..SettingData::blank()
@@ -397,7 +422,7 @@ pub(crate) fn build_zones_view(
                     } else {
                         "Needs at least two ungrouped players".to_owned()
                     },
-                    glyph: Some(Glyph::Speaker),
+                    glyph: Some(Glyph::Grouped),
                     control: "link",
                     available: can_multi,
                     ..SettingData::blank()
@@ -451,7 +476,7 @@ pub(crate) fn build_zones_view(
                         SettingData {
                             label: format!("Pair Subwoofer+ ({})", sub.name),
                             detail: format!("{} · connect wirelessly to a player", sub.model),
-                            glyph: Some(Glyph::Speaker),
+                            glyph: Some(Glyph::Group),
                             control: "link",
                             available: true,
                             ..SettingData::blank()
@@ -466,7 +491,7 @@ pub(crate) fn build_zones_view(
                         SettingData {
                             label: format!("Pair Secondary Speaker ({})", primary.name),
                             detail: "Waiting to link with a companion speaker".to_owned(),
-                            glyph: Some(Glyph::Speaker),
+                            glyph: Some(Glyph::Group),
                             control: "link",
                             available: true,
                             ..SettingData::blank()
@@ -533,12 +558,36 @@ pub(crate) fn build_zones_view(
                 FixedGroupKind::Surround => valid_surround_selection(&chosen_syncs),
             };
 
+            let hint = if valid {
+                format!("{} selected", page.selected.len())
+            } else {
+                match kind {
+                    FixedGroupKind::Stereo => {
+                        format!(
+                            "{} selected · pick two speakers supporting Left and Right",
+                            page.selected.len()
+                        )
+                    }
+                    FixedGroupKind::MultiPlayer => {
+                        format!(
+                            "{} selected · pick at least two players",
+                            page.selected.len()
+                        )
+                    }
+                    FixedGroupKind::Surround => {
+                        format!(
+                            "{} selected · pick a front master plus 1 or 2 rear speakers",
+                            page.selected.len()
+                        )
+                    }
+                }
+            };
             push_action(
                 &mut rows,
                 &mut actions,
                 SettingData {
                     label: "Continue".to_owned(),
-                    detail: format!("{} selected", page.selected.len()),
+                    detail: hint,
                     control: "button",
                     value: "Next".to_owned(),
                     available: valid,
@@ -562,30 +611,38 @@ pub(crate) fn build_zones_view(
                     glyph: Some(Glyph::Edit),
                     control: "text",
                     value: page.name.clone(),
-                    available: true,
+                    available: !page.creating,
                     as_typed: true,
                     ..SettingData::blank()
                 },
                 ZoneAction::SetName,
             );
 
-            let button_label = match kind {
-                FixedGroupKind::MultiPlayer => "Create Group",
-                FixedGroupKind::Stereo | FixedGroupKind::Surround => "Next",
+            let (row_label, button_label) = match kind {
+                FixedGroupKind::MultiPlayer => (
+                    "Create fixed group",
+                    if page.creating {
+                        "Creating…"
+                    } else {
+                        "Create"
+                    },
+                ),
+                FixedGroupKind::Stereo | FixedGroupKind::Surround => ("Continue", "Next"),
             };
             push_action(
                 &mut rows,
                 &mut actions,
                 SettingData {
-                    label: button_label.to_owned(),
+                    label: row_label.to_owned(),
                     detail: if page.name.trim().is_empty() {
                         "Enter a name to continue".to_owned()
                     } else {
                         format!("{} · {} players", kind.label(), page.selected.len())
                     },
+                    glyph: Some(Glyph::Check),
                     control: "button",
                     value: button_label.to_owned(),
-                    available: !page.name.trim().is_empty(),
+                    available: !page.creating && !page.name.trim().is_empty(),
                     ..SettingData::blank()
                 },
                 ZoneAction::NameNext,
@@ -604,7 +661,7 @@ pub(crate) fn build_zones_view(
                 index: -1,
                 label: format!("Playing a test tone on {master_name}"),
                 detail: "Pick whether that speaker sits on your Left or your Right".to_owned(),
-                glyph: Some(Glyph::Volume),
+                glyph: Some(Glyph::Sounding),
                 control: "none",
                 available: true,
                 ..SettingData::blank()
@@ -706,9 +763,22 @@ pub(crate) fn build_zones_view(
             push_heading(&mut rows, "Which rear speaker is making a sound?");
             rows.push(SettingData {
                 index: -1,
-                label: format!("Playing pink noise on {probe_name}"),
-                detail: "Pick whether that speaker sits on your Left Rear or Right Rear".to_owned(),
-                glyph: Some(Glyph::Volume),
+                label: if page.playing_rear_noise {
+                    format!("Playing pink noise on {probe_name}")
+                } else {
+                    format!("Identify {probe_name}")
+                },
+                detail: if page.playing_rear_noise {
+                    "Pick whether that speaker sits on your Left Rear or Right Rear".to_owned()
+                } else {
+                    "Press Play again to hear pink noise, then pick Left Rear or Right Rear"
+                        .to_owned()
+                },
+                glyph: Some(if page.playing_rear_noise {
+                    Glyph::Sounding
+                } else {
+                    Glyph::Volume
+                }),
                 control: "none",
                 available: true,
                 ..SettingData::blank()
@@ -721,7 +791,7 @@ pub(crate) fn build_zones_view(
                     detail: format!("{probe_name} is the left surround speaker"),
                     glyph: Some(Glyph::Speaker),
                     control: "button",
-                    value: "Left Rear".to_owned(),
+                    value: "Left".to_owned(),
                     available: true,
                     ..SettingData::blank()
                 },
@@ -735,7 +805,7 @@ pub(crate) fn build_zones_view(
                     detail: format!("{probe_name} is the right surround speaker"),
                     glyph: Some(Glyph::Speaker),
                     control: "button",
-                    value: "Right Rear".to_owned(),
+                    value: "Right".to_owned(),
                     available: true,
                     ..SettingData::blank()
                 },
@@ -779,6 +849,7 @@ pub(crate) fn build_zones_view(
                         detail: "Distance in meters".to_owned(),
                         glyph: Some(Glyph::Gauge),
                         control: "range",
+                        value: format!("{dist:.1}"),
                         number: dist,
                         minimum: 0.5,
                         maximum: 10.0,
@@ -796,9 +867,17 @@ pub(crate) fn build_zones_view(
                 SettingData {
                     label: format!("Create {}", page.name.trim()),
                     detail: "Bond these speakers into a Home Theater Group".to_owned(),
+                    glyph: Some(Glyph::Check),
                     control: "button",
-                    value: "Create".to_owned(),
-                    available: !page.name.trim().is_empty() && page.master.is_some(),
+                    value: if page.creating {
+                        "Creating…"
+                    } else {
+                        "Create"
+                    }
+                    .to_owned(),
+                    available: !page.creating
+                        && !page.name.trim().is_empty()
+                        && page.master.is_some(),
                     ..SettingData::blank()
                 },
                 ZoneAction::CreateSurround,
@@ -808,9 +887,15 @@ pub(crate) fn build_zones_view(
         }
 
         ZonesStep::EditFixedGroup => {
-            let Some(fg) = page.editing.as_ref() else {
+            let Some(saved_fg) = page.editing.as_ref() else {
                 return ("Fixed Group".to_owned(), rows, actions);
             };
+            // Re-read the live snapshot from `players` so channel swaps,
+            // renames, or volume changes reflect immediately without re-opening.
+            let live_fg = collect_fixed_groups(players)
+                .into_iter()
+                .find(|g| g.master_id == saved_fg.master_id);
+            let fg = live_fg.as_ref().unwrap_or(saved_fg);
             push_heading(&mut rows, fg.kind.label());
 
             // Modern firmware exposes full zone settings at `/Settings?id=zone`.
@@ -851,7 +936,7 @@ pub(crate) fn build_zones_view(
                     SettingData {
                         label: "Test Left / Right Sound".to_owned(),
                         detail: "Play speaker identification tone".to_owned(),
-                        glyph: Some(Glyph::Play),
+                        glyph: Some(Glyph::Sounding),
                         control: "button",
                         value: "Test".to_owned(),
                         available: true,
@@ -868,7 +953,7 @@ pub(crate) fn build_zones_view(
                     SettingData {
                         label: "Swap Left / Right".to_owned(),
                         detail: "Reverse which speaker plays Left and Right".to_owned(),
-                        glyph: Some(Glyph::Speaker),
+                        glyph: Some(Glyph::Swap),
                         control: "button",
                         value: "Swap".to_owned(),
                         available: true,
@@ -893,20 +978,26 @@ pub(crate) fn build_zones_view(
                 };
 
                 if member.is_master {
+                    let level = fg.master_volume.clamp(0, 100);
                     push_action(
                         &mut rows,
                         &mut actions,
                         SettingData {
                             label,
-                            detail: "Master level".to_owned(),
+                            detail: if fg.master_fixed_volume {
+                                "Master output is fixed".to_owned()
+                            } else {
+                                "Master level".to_owned()
+                            },
                             glyph: Some(Glyph::Volume),
                             control: "range",
-                            number: fg.master_volume.clamp(0, 100) as f32,
+                            value: level.to_string(),
+                            number: level as f32,
                             minimum: 0.0,
                             maximum: 100.0,
                             step: 1.0,
                             units: "%".to_owned(),
-                            available: fg.master_volume >= 0,
+                            available: !fg.master_fixed_volume && fg.master_volume >= 0,
                             ..SettingData::blank()
                         },
                         ZoneAction::SetMasterLevel(member.id),
@@ -920,6 +1011,7 @@ pub(crate) fn build_zones_view(
                             detail: "Channel trim".to_owned(),
                             glyph: Some(Glyph::Volume),
                             control: "range",
+                            value: format!("{:+.1}", sv.db),
                             number: sv.db,
                             minimum: sv.min,
                             maximum: sv.max,
@@ -934,10 +1026,14 @@ pub(crate) fn build_zones_view(
                     rows.push(SettingData {
                         index: -1,
                         label,
-                        detail: "Bonded member".to_owned(),
+                        detail: if page.loading_trims {
+                            "Loading channel trim…".to_owned()
+                        } else {
+                            "Bonded member".to_owned()
+                        },
                         glyph: Some(Glyph::Speaker),
                         control: "none",
-                        available: true,
+                        available: !page.loading_trims,
                         ..SettingData::blank()
                     });
                 }
@@ -957,7 +1053,11 @@ pub(crate) fn build_zones_view(
                             } else {
                                 "Test this channel's balance".to_owned()
                             },
-                            glyph: Some(Glyph::Play),
+                            glyph: Some(if playing {
+                                Glyph::Sounding
+                            } else {
+                                Glyph::Play
+                            }),
                             control: "button",
                             value: if playing { "Stop" } else { "Test" }.to_owned(),
                             available: true,
@@ -976,7 +1076,7 @@ pub(crate) fn build_zones_view(
                     SettingData {
                         label: format!("Confirm removing {}?", fg.name),
                         detail: "Each speaker will return as an independent player".to_owned(),
-                        glyph: Some(Glyph::Clear),
+                        glyph: Some(Glyph::Ungroup),
                         control: "button",
                         value: "Remove".to_owned(),
                         available: true,
@@ -1003,7 +1103,7 @@ pub(crate) fn build_zones_view(
                     SettingData {
                         label: "Remove Fixed Group".to_owned(),
                         detail: "Unbond these speakers".to_owned(),
-                        glyph: Some(Glyph::Clear),
+                        glyph: Some(Glyph::Ungroup),
                         control: "button",
                         value: "Remove".to_owned(),
                         available: true,
@@ -1017,7 +1117,9 @@ pub(crate) fn build_zones_view(
                 &mut rows,
                 &mut actions,
                 SettingData {
-                    label: "Done".to_owned(),
+                    label: "Finish editing".to_owned(),
+                    detail: "Return to Fixed Groups".to_owned(),
+                    glyph: Some(Glyph::Check),
                     control: "button",
                     value: "Done".to_owned(),
                     available: true,
@@ -1112,6 +1214,20 @@ pub(crate) fn build_zones_view(
                     available: false,
                     ..SettingData::blank()
                 });
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    SettingData {
+                        label: "Search again".to_owned(),
+                        detail: "Ask this speaker to scan for nearby companions".to_owned(),
+                        glyph: Some(Glyph::Rescan),
+                        control: "button",
+                        value: "Scan".to_owned(),
+                        available: true,
+                        ..SettingData::blank()
+                    },
+                    ZoneAction::RefreshUnpaired(sec.primary_id),
+                );
             } else if let Some(sel) = sec.selected_index.and_then(|i| sec.slaves.get(i)) {
                 rows.push(SettingData {
                     index: -1,

@@ -164,7 +164,7 @@ impl Repeat {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Client {
     id: DeviceId,
     base: String,
@@ -182,6 +182,17 @@ pub struct Client {
     autofill: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Optional HTTP Basic credentials when a player requires authentication.
     auth: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("id", &self.id)
+            .field("base", &self.base)
+            .field("autofill", &self.autofill())
+            .field("has_auth", &self.auth.lock().unwrap().is_some())
+            .finish()
+    }
 }
 
 const UI_CONTEXT: &str = "x-sovi-ui-context";
@@ -496,19 +507,29 @@ impl Client {
     /// syntaxes to keep up with, and it holds for spellings nobody has thought
     /// of yet.
     fn resolve(&self, base: &str, path: &str) -> Result<reqwest::Url> {
+        if path.trim().is_empty() {
+            return Err(Error::OffPlayer {
+                device: self.id,
+                url: "(empty)".to_owned(),
+            });
+        }
         let base = reqwest::Url::parse(base).map_err(|_| Error::OffPlayer {
             device: self.id,
-            url: base.to_owned(),
+            url: sanitize_url(base),
         })?;
         let url = base.join(path).map_err(|_| Error::OffPlayer {
             device: self.id,
-            url: path.to_owned(),
+            url: sanitize_url(path),
         })?;
 
-        if url.host_str() != base.host_str() {
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.host_str() != base.host_str()
+        {
             return Err(Error::OffPlayer {
                 device: self.id,
-                url: url.to_string(),
+                url: sanitize_url(url.as_str()),
             });
         }
         Ok(url)
@@ -813,6 +834,9 @@ impl Client {
         let mut request = self
             .http
             .get(self.resolve(&self.base, "/Settings")?)
+            .header("x-sovi-schema-version", SCHEMA_VERSION)
+            .header("x-sovi-ui-schema-version", UI_SCHEMA_VERSION)
+            .header(SOVI_TZ, time_zone())
             .timeout(REQUEST_TIMEOUT);
         if let Some(id) = page {
             request = request.query(&[("id", id)]);
@@ -1408,6 +1432,9 @@ impl Client {
     /// Everything is sent, not only what changed: this is a replacement, and a
     /// field left out is a field cleared.
     pub async fn edit_preset(&self, slot: u32, preset: &crate::screen::Preset) -> Result<()> {
+        if slot == 0 {
+            return Err(Error::Refused("preset slot must be at least 1".to_owned()));
+        }
         let Some(url) = preset.url.as_deref() else {
             return Err(Error::Refused(
                 "a preset needs something to play".to_owned(),
@@ -1426,14 +1453,19 @@ impl Client {
             vol_str = vol.min(100).to_string();
             query.push(("volume", &vol_str));
         }
-        if preset.shuffle == Some(true) {
-            query.push(("shuffle", "1"));
+        match preset.shuffle {
+            Some(true) => query.push(("shuffle", "1")),
+            Some(false) => query.push(("shuffle", "0")),
+            None => {}
         }
         self.command("/SetPreset", &query).await
     }
 
     /// Delete the preset in `slot` (`GET /SetPreset?id=<slot>&delete=1`).
     pub async fn delete_preset(&self, slot: u32) -> Result<()> {
+        if slot == 0 {
+            return Err(Error::Refused("preset slot must be at least 1".to_owned()));
+        }
         let slot = slot.to_string();
         self.command("/SetPreset", &[("id", slot.as_str()), ("delete", "1")])
             .await
@@ -1447,15 +1479,25 @@ impl Client {
         let resolved = self.resolve(&self.base, url)?;
         let request = self.http.get(resolved).timeout(Duration::from_secs(60));
         let mut response = self.send(request).await?;
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_DOWNLOAD_BYTES as u64)
+        {
+            return Err(Error::Oversized {
+                device: self.id,
+                limit: MAX_DOWNLOAD_BYTES,
+            });
+        }
         let filename = response
             .headers()
             .get(reqwest::header::CONTENT_DISPOSITION)
             .and_then(|v| v.to_str().ok())
             .and_then(extract_filename);
+        let landed_url = response.url().clone();
         let mut out = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|cause| Error::Http {
             device: self.id,
-            cause,
+            cause: cause.with_url(landed_url.clone()),
             body: String::new(),
         })? {
             if out.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
@@ -1470,19 +1512,37 @@ impl Client {
     }
 
     /// Upload a file to a `class="upload"` setting endpoint using
-    /// `multipart/form-data` with field name `file`.
+    /// `multipart/form-data` with field name `file` (capped at 32 MiB).
     pub async fn upload_setting(&self, url: &str, filename: &str, bytes: &[u8]) -> Result<String> {
-        let boundary = "----AzzurroUploadBoundary7f9a3e2c";
-        let safe_name: String = filename
+        const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+        if bytes.len() > MAX_UPLOAD_BYTES {
+            return Err(Error::Refused(
+                "upload file exceeds 32 MiB limit".to_owned(),
+            ));
+        }
+        let mut boundary = "----AzzurroUploadBoundary7f9a3e2c".to_owned();
+        let mut suffix: u64 = 0;
+        while bytes
+            .windows(boundary.len())
+            .any(|w| w == boundary.as_bytes())
+        {
+            suffix += 1;
+            boundary = format!("----AzzurroUploadBoundary7f9a3e2c_{suffix}");
+        }
+        let base_name = filename.rsplit(['/', '\\']).next().unwrap_or("");
+        let safe_name: String = base_name
             .chars()
-            .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\\' | '/'))
+            .filter(|c| {
+                !matches!(c, '"' | ';' | '\\' | '/') && !c.is_control() && !is_bidi_control(*c)
+            })
             .collect();
-        let safe_name = if safe_name.is_empty() {
+        let safe_name = safe_name.trim();
+        let safe_name = if safe_name.is_empty() || matches!(safe_name, "." | "..") {
             "upload.bin"
         } else {
-            safe_name.as_str()
+            safe_name
         };
-        let mut body = Vec::with_capacity(bytes.len() + 256);
+        let mut body = Vec::with_capacity(bytes.len().saturating_add(256));
         body.extend_from_slice(
             format!(
                 "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
@@ -1532,10 +1592,9 @@ impl Client {
         if let Some(p) = password.filter(|s| !s.is_empty()) {
             push_pair(&mut form, "password", p);
         }
-        let web_base = format!("http://{}", self.id.host);
         let request = self
             .http
-            .post(self.resolve(&web_base, "/AddShare")?)
+            .post(self.web_url("/AddShare")?)
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
@@ -1556,17 +1615,21 @@ impl Client {
             "sharename={}",
             percent_encoding::utf8_percent_encode(sharename, percent_encoding::NON_ALPHANUMERIC)
         );
-        let web_base = format!("http://{}", self.id.host);
         let request = self
             .http
-            .post(self.resolve(&web_base, "/RemoveShare")?)
+            .post(self.web_url("/RemoveShare")?)
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
             )
             .timeout(REQUEST_TIMEOUT)
             .body(body);
-        self.send(request).await.map(drop)
+        let response = self.send(request).await?;
+        let reply = self.body(response).await?;
+        if let Some(msg) = crate::zones::parse_error_message(&reply) {
+            return Err(Error::Refused(msg));
+        }
+        Ok(())
     }
 
     /// Trigger a music library reindex (`GET /Reindex`).
@@ -1868,6 +1931,9 @@ impl Client {
             )
             .await?;
         if let Some(msg) = crate::zones::parse_error_message(&body) {
+            if force {
+                return Err(Error::Refused(msg));
+            }
             return Ok(Some(msg));
         }
         Ok(None)
@@ -1895,6 +1961,11 @@ impl Client {
     /// Create a persistent fixed group (stereo pair, multi-player group, or
     /// home theater surround zone) with this player as master.
     pub async fn create_fixed_group(&self, spec: &crate::zones::FixedGroupSpec) -> Result<()> {
+        if spec.slave_ids().contains(&self.id) {
+            return Err(Error::Refused(
+                "a fixed group master cannot also be listed as a slave".to_owned(),
+            ));
+        }
         let pairs = spec.to_query()?;
         let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let body = self.get_text("/AddSlave", &borrowed, ZONE_TIMEOUT).await?;
@@ -1918,7 +1989,32 @@ impl Client {
             }
             return Ok(());
         }
-        self.remove_slaves(slaves).await
+        if slaves.is_empty() {
+            return Err(Error::Refused(
+                "no fixed-group slaves to ungroup".to_owned(),
+            ));
+        }
+        let hosts = slaves
+            .iter()
+            .map(|s| s.host.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let ports = slaves
+            .iter()
+            .map(|s| s.port.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = self
+            .get_text(
+                "/RemoveSlave",
+                &[("slaves", &hosts), ("ports", &ports)],
+                ZONE_TIMEOUT,
+            )
+            .await?;
+        if let Some(msg) = crate::zones::parse_error_message(&body) {
+            return Err(Error::Refused(msg));
+        }
+        Ok(())
     }
 
     /// Pair a wireless Subwoofer+ to this player.
@@ -1930,7 +2026,7 @@ impl Client {
                 "/AddSlave",
                 &[
                     ("slave", &host),
-                    ("ports", &port),
+                    ("port", &port),
                     ("slaveChannelMode", "subwoofer"),
                     ("pairSlave", "1"),
                 ],
@@ -2076,7 +2172,18 @@ impl Client {
 
     /// Select an audio preset / listening mode (`POST <url>` with `{"preset":"<name>"}`).
     pub async fn set_audio_preset(&self, url: &str, name: &str) -> Result<()> {
-        let body = format!("{{\"preset\":{}}}", json_string(name));
+        self.set_audio_preset_field(url, "preset", name).await
+    }
+
+    /// Select an audio preset / listening mode using the setting's declared
+    /// JSON key (`AudioPreset::name`, defaulting to `"preset"`).
+    pub async fn set_audio_preset_field(&self, url: &str, field: &str, value: &str) -> Result<()> {
+        let key = if field.trim().is_empty() {
+            "preset"
+        } else {
+            field.trim()
+        };
+        let body = format!("{{{}:{}}}", json_string(key), json_string(value));
         let request = self
             .http
             .post(self.resolve(&self.base, url)?)
@@ -2089,16 +2196,15 @@ impl Client {
     /// Read paired and discovered Bluetooth audio output devices (`/BTDevices`).
     pub async fn bluetooth_devices(
         &self,
-        etag: Option<u32>,
+        etag: Option<&str>,
         timeout: Option<u32>,
     ) -> Result<crate::zones::BluetoothDevices> {
-        let etag_s = etag.map(|e| e.to_string());
         let timeout_s = timeout.map(|t| t.to_string());
         let mut query: Vec<(&str, &str)> = Vec::new();
         if let Some(ref t) = timeout_s {
             query.push(("timeout", t));
         }
-        if let Some(ref e) = etag_s {
+        if let Some(e) = etag.map(str::trim).filter(|s| !s.is_empty()) {
             query.push(("etag", e));
         }
         let req_timeout = timeout
@@ -2141,22 +2247,28 @@ impl Client {
     }
 }
 
-/// Best-effort `filename="..."` extraction from `Content-Disposition`.
+/// Best-effort safe `filename="..."` extraction from `Content-Disposition`.
 fn extract_filename(header: &str) -> Option<String> {
     for part in header.split(';') {
-        let part = part.trim();
-        if let Some(rest) = part
-            .strip_prefix("filename=")
-            .or_else(|| part.strip_prefix("FILENAME="))
-        {
-            let trimmed = rest.trim().trim_matches('"');
-            let clean: String = trimmed
-                .chars()
-                .filter(|c| !matches!(c, '/' | '\\' | '\0' | '\r' | '\n'))
-                .collect();
-            if !clean.is_empty() {
-                return Some(clean);
-            }
+        let Some((key, rest)) = part.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("filename") {
+            continue;
+        }
+        let trimmed = rest.trim().trim_matches('"');
+        let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
+        let clean: String = leaf
+            .chars()
+            .filter(|c| {
+                !matches!(c, '/' | '\\' | ':' | '"' | '\0')
+                    && !c.is_control()
+                    && !is_bidi_control(*c)
+            })
+            .collect();
+        let clean = clean.trim();
+        if !clean.is_empty() && !matches!(clean, "." | "..") && !clean.starts_with('.') {
+            return Some(clean.to_owned());
         }
     }
     None
@@ -2334,7 +2446,7 @@ fn strip_terminal_controls_bounded(text: &str, limit: usize) -> (String, bool) {
 /// track titles are UTF-8 and slicing bytes would panic on the one document
 /// anyone actually needs to read. Terminal control sequences and Unicode BiDi
 /// overrides are stripped so a player body cannot forge terminal output.
-fn snippet(body: &str) -> String {
+pub(crate) fn snippet(body: &str) -> String {
     const LIMIT: usize = 240;
     let (clean, truncated) = strip_terminal_controls_bounded(body, LIMIT);
     let clean = clean.trim_end();
@@ -2343,6 +2455,26 @@ fn snippet(body: &str) -> String {
     } else {
         clean.to_owned()
     }
+}
+
+/// Sanitize a URL or path before surfacing it in an error message: strip any
+/// userinfo, query parameters, fragments, and terminal control characters so
+/// credentials or secrets never leak into logs or UI toasts.
+pub(crate) fn sanitize_url(raw: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return snippet(parsed.as_str());
+    }
+    let without_frag = raw.split('#').next().unwrap_or(raw);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let without_userinfo = match without_query.rsplit_once('@') {
+        Some((_, after)) => after,
+        None => without_query,
+    };
+    snippet(without_userinfo)
 }
 
 /// A long-poll on one player's `/Status`.
@@ -3721,5 +3853,145 @@ mod tests {
             "expected 401 unauthorized, got {err:?}"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn client_debug_redacts_credentials_and_resolve_enforces_safety() {
+        let addr: std::net::SocketAddr = "192.0.2.10:11000".parse().unwrap();
+        let client = client_at(addr);
+        client.set_credentials(Some(("admin_user".into(), "super_secret_pw".into())));
+        let dbg = format!("{client:?}");
+        assert!(dbg.contains("has_auth: true"));
+        assert!(!dbg.contains("admin_user"));
+        assert!(!dbg.contains("super_secret_pw"));
+
+        assert!(client.resolve(&client.base, "").is_err());
+        assert!(client.resolve(&client.base, "   ").is_err());
+        assert!(
+            client
+                .resolve(&client.base, "ftp://192.0.2.10:11000/x")
+                .is_err()
+        );
+        assert!(
+            client
+                .resolve(&client.base, "http://user:secret@192.0.2.10:11000/Status")
+                .is_err()
+        );
+        let off = client
+            .resolve(
+                &client.base,
+                "https://user:secret@example.invalid/path?token=xyz#frag",
+            )
+            .unwrap_err();
+        let msg = off.to_string();
+        assert!(!msg.contains("secret"));
+        assert!(!msg.contains("token=xyz"));
+        assert!(!msg.contains("#frag"));
+        assert!(msg.contains("https://example.invalid/path"));
+
+        // Hardened Content-Disposition filename extraction.
+        assert_eq!(
+            extract_filename("attachment; FILENAME=\"../../evil:name\r\n.zip\"").as_deref(),
+            Some("evilname.zip")
+        );
+        assert_eq!(extract_filename(r#"attachment; filename="..""#), None);
+        assert_eq!(extract_filename(r#"attachment; filename=".hidden""#), None);
+    }
+
+    #[tokio::test]
+    async fn preset_zone_upload_and_settings_hardening_guards() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let player = fake_player::Player::with_routes(vec![
+            ("/SetPreset", "<presets prid=\"1\"/>".to_owned()),
+            (
+                "/AddSlave",
+                "<addSlave><zoneSlave id=\"192.0.2.20\" port=\"11000\"/></addSlave>".to_owned(),
+            ),
+            ("/RemoveSlave", "<error>slave busy</error>".to_owned()),
+        ])
+        .await;
+        let client = client_at(player.address());
+
+        // Slot 0 refused for edit & delete.
+        let p = crate::screen::Preset {
+            name: "Test".into(),
+            url: Some("TuneIn:s1".into()),
+            image: None,
+            volume: None,
+            shuffle: Some(false),
+        };
+        assert!(client.edit_preset(0, &p).await.is_err());
+        assert!(client.delete_preset(0).await.is_err());
+
+        // shuffle=Some(false) sends explicit shuffle=0.
+        client.edit_preset(1, &p).await.unwrap();
+        assert!(
+            player
+                .asked()
+                .iter()
+                .any(|u| u.starts_with("/SetPreset?") && u.contains("shuffle=0"))
+        );
+
+        // pair_subwoofer sends `port=`, not `ports=`.
+        let sub: DeviceId = "192.0.2.20:11000".parse().unwrap();
+        client.pair_subwoofer(sub).await.unwrap();
+        assert!(player.asked().iter().any(|u| u.contains("/AddSlave?")
+            && u.contains("port=11000")
+            && !u.contains("ports=")));
+
+        // create_fixed_group rejects self as slave; remove_fixed_group rejects empty slaves.
+        let self_spec = crate::zones::FixedGroupSpec::StereoPair {
+            name: "Self".into(),
+            master_channel: crate::zones::ChannelMode::Left,
+            slave: client.id(),
+        };
+        assert!(client.create_fixed_group(&self_spec).await.is_err());
+        assert!(client.remove_fixed_group(None, &[]).await.is_err());
+
+        // remove_slave_checked returns Err even when force == true if player replies <error>.
+        assert!(client.remove_slave_checked(sub, true).await.is_err());
+
+        // upload_setting avoids boundary collisions and settings() sends schema/tz headers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = captured.clone();
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap();
+                sink.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let body = if idx == 0 {
+                    "ok"
+                } else {
+                    r#"<settings pageId="root"/>"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let c2 = client_at(addr);
+        let payload = b"contains ----AzzurroUploadBoundary7f9a3e2c inside";
+        c2.upload_setting("/restore", "../bad;name.zip", payload)
+            .await
+            .unwrap();
+        c2.settings(Some("/Settings")).await.unwrap();
+        server.await.unwrap();
+
+        let reqs = captured.lock().unwrap();
+        assert!(reqs[0].contains("boundary=----AzzurroUploadBoundary7f9a3e2c_1"));
+        assert!(reqs[0].contains(r#"filename="badname.zip""#));
+        let settings_hdrs = reqs[1].to_ascii_lowercase();
+        assert!(settings_hdrs.contains("x-sovi-schema-version:"));
+        assert!(settings_hdrs.contains("x-sovi-ui-schema-version:"));
+        assert!(settings_hdrs.contains("x-sovi-tz:"));
     }
 }

@@ -59,6 +59,10 @@ pub struct Discovery {
     /// is held only long enough to clone the handle out; nothing awaits under
     /// it.
     socket: Mutex<Arc<UdpSocket>>,
+    /// Monotonic generation bumped on every [`Discovery::rebind`] so any
+    /// in-flight [`Discovery::recv`] wakes immediately and switches to the new
+    /// socket instead of staying blocked on the stale one.
+    rebind_tx: tokio::sync::watch::Sender<u64>,
     /// Reads that have failed, for the tests alone.
     ///
     /// The error arm of [`Discovery::recv`] is reached by asking the kernel
@@ -74,8 +78,10 @@ pub struct Discovery {
 impl Discovery {
     /// Bind the LSDP port.
     pub fn bind() -> Result<Self> {
+        let (rebind_tx, _) = tokio::sync::watch::channel(0u64);
         Ok(Self {
             socket: Mutex::new(Arc::new(open()?)),
+            rebind_tx,
             #[cfg(test)]
             failed_reads: std::sync::atomic::AtomicU32::new(0),
         })
@@ -91,6 +97,8 @@ impl Discovery {
     pub fn rebind(&self) -> Result<()> {
         let fresh = open()?;
         *self.socket.lock().unwrap() = Arc::new(fresh);
+        self.rebind_tx
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
         Ok(())
     }
 
@@ -150,14 +158,27 @@ impl Discovery {
     /// [`FAILURES_MEANING_THE_SOCKET`] — comes back as an error, which is the
     /// caller's cue to [`Discovery::rebind`] rather than to give up.
     pub async fn recv(&self) -> Result<Vec<Announce>> {
-        let socket = self.socket();
+        let mut rebind_rx = self.rebind_tx.subscribe();
+        let _ = rebind_rx.borrow_and_update();
+        let mut socket = self.socket();
         // On the heap: this future is held across the `select!` in
         // `sweep_with` and for as long as a listening loop is waiting, and a
         // buffer this size is not something to be moving about with it.
         let mut buf = vec![0u8; RECEIVE_BUFFER];
         let mut failures = 0;
         loop {
-            let (n, from) = match socket.recv_from(&mut buf).await {
+            let read = tokio::select! {
+                res = socket.recv_from(&mut buf) => res,
+                changed = rebind_rx.changed() => {
+                    if changed.is_ok() {
+                        socket = self.socket();
+                        failures = 0;
+                        continue;
+                    }
+                    return Err(std::io::Error::other("discovery socket closed").into());
+                }
+            };
+            let (n, from) = match read {
                 Ok(read) => {
                     failures = 0;
                     read
@@ -470,16 +491,19 @@ fn on_subnet(ip: u32, mask: u32, candidate: u32) -> bool {
 /// this is what the official controller computes. Loopback and non-IPv4
 /// interfaces are dropped; if that leaves nothing, fall back to the limited
 /// broadcast address, which at least reaches a directly attached segment.
-/// Sorted snapshot of active non-loopback IPv4 `(interface, address)` pairs,
-/// used to detect network interface or subnet changes and join mDNS multicast.
-pub fn interface_signature() -> Vec<(String, Ipv4Addr)> {
-    let mut list: Vec<(String, Ipv4Addr)> = if_addrs::get_if_addrs()
+/// Sorted snapshot of active non-loopback IPv4 `(interface, address, netmask)`
+/// tuples, used to detect network interface or subnet changes and join mDNS
+/// multicast.
+pub fn interface_signature() -> Vec<(String, Ipv4Addr, Ipv4Addr)> {
+    let mut list: Vec<(String, Ipv4Addr, Ipv4Addr)> = if_addrs::get_if_addrs()
         .into_iter()
         .flatten()
         .filter(|iface| !iface.is_loopback())
         .filter_map(|iface| match iface.addr {
-            if_addrs::IfAddr::V4(v4) => Some((iface.name, v4.ip)),
-            if_addrs::IfAddr::V6(_) => None,
+            if_addrs::IfAddr::V4(v4) if !v4.ip.is_unspecified() => {
+                Some((iface.name, v4.ip, v4.netmask))
+            }
+            _ => None,
         })
         .collect();
     list.sort();
@@ -536,8 +560,10 @@ impl Discovery {
     /// every interface and broadcasts to the network, which is not something a
     /// test should do.
     fn over(socket: UdpSocket) -> Self {
+        let (rebind_tx, _) = tokio::sync::watch::channel(0u64);
         Self {
             socket: Mutex::new(Arc::new(socket)),
+            rebind_tx,
             failed_reads: std::sync::atomic::AtomicU32::new(0),
         }
     }
@@ -549,6 +575,8 @@ impl Discovery {
     /// is still open.
     fn rebind_over(&self, socket: UdpSocket) {
         *self.socket.lock().unwrap() = Arc::new(socket);
+        self.rebind_tx
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 
     /// How many reads have failed so far. See [`Discovery::failed_reads`].

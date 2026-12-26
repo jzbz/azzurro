@@ -24,6 +24,7 @@ pub(crate) enum PlayerToolAction {
     MovePlaybackHere(DeviceId),
     SelectAudioPreset {
         url: String,
+        field_name: String,
         option_names: Vec<String>,
     },
     SelectChassisInput {
@@ -51,6 +52,8 @@ pub(crate) struct PlayerToolsPage {
     pub(crate) loading_preset: bool,
     pub(crate) bluetooth: Option<BluetoothDevices>,
     pub(crate) loading_bt: bool,
+    pub(crate) bt_busy: bool,
+    pub(crate) bt_error: Option<String>,
     pub(crate) setup_name: String,
     pub(crate) actions: Vec<PlayerToolAction>,
 }
@@ -66,6 +69,8 @@ impl PlayerToolsPage {
             loading_preset: has_preset,
             bluetooth: None,
             loading_bt: false,
+            bt_busy: false,
+            bt_error: None,
             actions: Vec::new(),
         }
     }
@@ -111,7 +116,7 @@ pub(crate) fn build_player_tools_view(
                     SettingData {
                         label: "Move playback here".to_owned(),
                         detail: "Transfer the active queue and playback to this player".to_owned(),
-                        glyph: Some(Glyph::Play),
+                        glyph: Some(Glyph::Swap),
                         control: "button",
                         value: "Transfer".to_owned(),
                         available: true,
@@ -151,6 +156,7 @@ pub(crate) fn build_player_tools_view(
                     },
                     PlayerToolAction::SelectAudioPreset {
                         url: url.clone(),
+                        field_name: preset.name.clone(),
                         option_names: names,
                     },
                 );
@@ -244,7 +250,7 @@ pub(crate) fn build_player_tools_view(
                     SettingData {
                         label: "Edit Fixed Group".to_owned(),
                         detail: "Adjust channel trim, swap L/R, or dissolve this group".to_owned(),
-                        glyph: Some(Glyph::Speaker),
+                        glyph: Some(Glyph::Grouped),
                         control: "link",
                         available: true,
                         ..SettingData::blank()
@@ -260,7 +266,7 @@ pub(crate) fn build_player_tools_view(
                     SettingData {
                         label: "Pair Subwoofer+".to_owned(),
                         detail: "Bond this subwoofer wirelessly to a player".to_owned(),
-                        glyph: Some(Glyph::Speaker),
+                        glyph: Some(Glyph::Group),
                         control: "link",
                         available: true,
                         ..SettingData::blank()
@@ -276,7 +282,7 @@ pub(crate) fn build_player_tools_view(
                     SettingData {
                         label: "Pair Secondary Speaker".to_owned(),
                         detail: "Link with a companion speaker".to_owned(),
-                        glyph: Some(Glyph::Speaker),
+                        glyph: Some(Glyph::Group),
                         control: "link",
                         available: true,
                         ..SettingData::blank()
@@ -318,6 +324,7 @@ pub(crate) fn build_player_tools_view(
 
         PlayerToolsStep::Bluetooth => {
             push_heading(&mut rows, "Bluetooth Headphones");
+            let busy = page.loading_bt || page.bt_busy;
             push_action(
                 &mut rows,
                 &mut actions,
@@ -332,7 +339,7 @@ pub(crate) fn build_player_tools_view(
                         "Scan"
                     }
                     .to_owned(),
-                    available: !page.loading_bt,
+                    available: !busy,
                     ..SettingData::blank()
                 },
                 PlayerToolAction::BluetoothRefresh,
@@ -370,7 +377,7 @@ pub(crate) fn build_player_tools_view(
                                     glyph: Some(Glyph::Headphones),
                                     control: "button",
                                     value: "Disconnect".to_owned(),
-                                    available: true,
+                                    available: !busy,
                                     ..SettingData::blank()
                                 },
                                 PlayerToolAction::BluetoothDisconnect,
@@ -385,7 +392,7 @@ pub(crate) fn build_player_tools_view(
                                     glyph: Some(Glyph::Headphones),
                                     control: "button",
                                     value: "Connect".to_owned(),
-                                    available: !dev.connecting,
+                                    available: !dev.connecting && !busy,
                                     ..SettingData::blank()
                                 },
                                 PlayerToolAction::BluetoothConnect(dev.id.clone()),
@@ -400,7 +407,7 @@ pub(crate) fn build_player_tools_view(
                                 glyph: Some(Glyph::Clear),
                                 control: "button",
                                 value: "Forget".to_owned(),
-                                available: true,
+                                available: !busy,
                                 ..SettingData::blank()
                             },
                             PlayerToolAction::BluetoothUnpair(dev.id.clone()),
@@ -420,7 +427,7 @@ pub(crate) fn build_player_tools_view(
                                 glyph: Some(Glyph::Bluetooth),
                                 control: "button",
                                 value: "Pair".to_owned(),
-                                available: true,
+                                available: !busy,
                                 ..SettingData::blank()
                             },
                             PlayerToolAction::BluetoothConnect(dev.id.clone()),
@@ -438,6 +445,25 @@ pub(crate) fn build_player_tools_view(
                         ..SettingData::blank()
                     });
                 }
+            } else if page.loading_bt {
+                rows.push(SettingData {
+                    index: -1,
+                    label: "Loading Bluetooth devices…".to_owned(),
+                    glyph: Some(Glyph::Bluetooth),
+                    control: "none",
+                    available: false,
+                    ..SettingData::blank()
+                });
+            } else if let Some(err) = page.bt_error.as_ref() {
+                rows.push(SettingData {
+                    index: -1,
+                    label: "Could not read Bluetooth devices".to_owned(),
+                    detail: err.clone(),
+                    glyph: Some(Glyph::Info),
+                    control: "none",
+                    available: false,
+                    ..SettingData::blank()
+                });
             }
 
             (format!("{} · Bluetooth", page.name), rows, actions)
@@ -466,6 +492,7 @@ pub(crate) fn build_player_tools_view(
                 SettingData {
                     label: "Finish setup".to_owned(),
                     detail: "Save room name and mark player ready".to_owned(),
+                    glyph: Some(Glyph::Check),
                     control: "button",
                     value: "Save & Finish".to_owned(),
                     available: !page.setup_name.trim().is_empty(),
@@ -479,7 +506,7 @@ pub(crate) fn build_player_tools_view(
                 SettingData {
                     label: "Check for firmware update".to_owned(),
                     detail: "Verify whether newer firmware is available before use".to_owned(),
-                    glyph: Some(Glyph::Info),
+                    glyph: Some(Glyph::Rescan),
                     control: "link",
                     available: true,
                     ..SettingData::blank()

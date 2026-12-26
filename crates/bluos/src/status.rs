@@ -34,6 +34,22 @@ where
     Ok(raw.and_then(|raw| raw.trim().parse().ok()))
 }
 
+/// A finite `f32` that may arrive blank, non-numeric, `NaN`, or `inf`.
+pub(crate) fn lenient_finite_f32<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(lenient::<D, f32>(deserializer)?.filter(|v| v.is_finite()))
+}
+
+/// A finite `f64` that may arrive blank, non-numeric, `NaN`, or `inf`.
+pub(crate) fn lenient_finite_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(lenient::<D, f64>(deserializer)?.filter(|v| v.is_finite()))
+}
+
 /// A boolean attribute/element that may arrive as `true`/`false`, `1`/`0`, or
 /// blank (which parses as `None` rather than failing the whole document).
 pub(crate) fn lenient_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
@@ -84,7 +100,7 @@ pub struct SyncStatus {
     pub version: Option<String>,
     #[serde(rename = "@volume", default, deserialize_with = "lenient")]
     pub volume: Option<i32>,
-    #[serde(rename = "@db", default, deserialize_with = "lenient")]
+    #[serde(rename = "@db", default, deserialize_with = "lenient_finite_f32")]
     pub db: Option<f32>,
     #[serde(rename = "@mute", default, deserialize_with = "lenient")]
     pub mute: Option<u8>,
@@ -127,7 +143,7 @@ pub struct SyncStatus {
     #[serde(rename = "@channelName")]
     pub channel_name: Option<String>,
     /// Listener distance in meters for surround zones.
-    #[serde(rename = "@distance", default, deserialize_with = "lenient")]
+    #[serde(rename = "@distance", default, deserialize_with = "lenient_finite_f32")]
     pub distance: Option<f32>,
     /// True when a subwoofer is paired with this player.
     #[serde(rename = "@hasSubwoofer", default, deserialize_with = "lenient_bool")]
@@ -341,33 +357,43 @@ impl SyncStatus {
 
     /// Room/group name to display in the player list (uses `zone` on a fixed-group master).
     pub fn display_name(&self) -> &str {
-        self.zone
-            .as_deref()
-            .filter(|z| !z.trim().is_empty())
-            .unwrap_or(&self.name)
+        if self.is_fixed_group_master() {
+            self.zone
+                .as_deref()
+                .map(str::trim)
+                .filter(|z| !z.is_empty())
+                .unwrap_or(&self.name)
+        } else {
+            &self.name
+        }
     }
 
     /// Whether this player is the master of a fixed group (stereo pair,
     /// home theater surround zone, or named multi-player group).
     pub fn is_fixed_group_master(&self) -> bool {
-        self.zone.as_deref().is_some_and(|z| !z.trim().is_empty())
+        self.zone_master == Some(true)
+            || (self.zone.as_deref().is_some_and(|z| !z.trim().is_empty())
+                && !self.is_fixed_group_slave()
+                && self.zone_master != Some(false))
     }
 
-    /// Whether this player is a managed fixed-group slave.
+    /// Whether this player is a fixed-group slave (modern `managedZoneSlave`
+    /// or pre-3.16 `zoneSlave` attribute).
     pub fn is_fixed_group_slave(&self) -> bool {
-        self.managed_zone_slave.unwrap_or(false)
+        self.managed_zone_slave.unwrap_or(false) || self.has_zone_slave_marker()
     }
 
     /// Whether this player carries the `zoneSlave` attribute (pre-3.16 or modern slave).
     pub fn has_zone_slave_marker(&self) -> bool {
         self.zone_slave_attr
             .as_deref()
-            .is_some_and(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("false"))
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("false") && s != "0")
     }
 
     /// Whether this player belongs to any fixed group (as master or slave).
     pub fn is_in_fixed_group(&self) -> bool {
-        self.is_fixed_group_master() || self.is_fixed_group_slave() || self.has_zone_slave_marker()
+        self.is_fixed_group_master() || self.is_fixed_group_slave()
     }
 
     /// Which kind of fixed group this master leads, if it leads one.
@@ -425,29 +451,35 @@ impl SyncStatus {
 
     /// Whether this player supports L/R channel swapping.
     pub fn can_swap_channels(&self) -> bool {
-        self.lr_swap.is_some()
+        self.lr_swap
+            .as_ref()
+            .and_then(|s| s.url.as_deref())
+            .is_some_and(|u| !u.trim().is_empty())
     }
 
     /// Audio preset setting URL, checking both `audioPresetUrl` and `soundbar_settings`.
     pub fn effective_audio_preset_url(&self) -> Option<&str> {
+        let usable = |u: &&str| !u.trim().is_empty();
         self.audio_preset_url
             .as_ref()
             .and_then(|u| u.url.as_deref())
+            .filter(usable)
             .or_else(|| {
                 self.soundbar_settings
                     .as_ref()
                     .and_then(|u| u.url.as_deref())
+                    .filter(usable)
             })
-            .filter(|u| !u.is_empty())
     }
 
     /// Icon path, preferring battery icon when present.
     pub fn effective_icon(&self) -> Option<&str> {
+        let usable = |i: &&str| !i.trim().is_empty();
         self.battery
             .as_ref()
             .and_then(|b| b.icon.as_deref())
-            .or(self.icon.as_deref())
-            .filter(|i| !i.is_empty())
+            .filter(usable)
+            .or_else(|| self.icon.as_deref().filter(usable))
     }
 
     /// Parsed slave dB trim, when reported on `<slaveVolume>`.
@@ -536,9 +568,9 @@ pub struct Master {
     pub port: Option<u16>,
     /// True while the slave has lost its master and is trying to get it back.
     /// Worth showing rather than pretending the group is healthy.
-    #[serde(rename = "@reconnecting")]
+    #[serde(rename = "@reconnecting", default, deserialize_with = "lenient_bool")]
     pub reconnecting: Option<bool>,
-    #[serde(rename = "$text")]
+    #[serde(rename = "$text", default)]
     pub host: String,
 }
 
@@ -589,7 +621,7 @@ fn peer_device_id(raw_host: &str, port: Option<u16>) -> Option<DeviceId> {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ZoneOptions {
     /// Whether more than one player can join the zone.
-    #[serde(rename = "@multi")]
+    #[serde(rename = "@multi", default, deserialize_with = "lenient_bool")]
     pub multi: Option<bool>,
     #[serde(default, rename = "option")]
     pub options: Vec<ZoneOption>,
@@ -597,12 +629,12 @@ pub struct ZoneOptions {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ZoneOption {
-    #[serde(rename = "@canHaveCentre")]
+    #[serde(rename = "@canHaveCentre", default, deserialize_with = "lenient_bool")]
     pub can_have_centre: Option<bool>,
-    #[serde(rename = "@zoneMaster")]
+    #[serde(rename = "@zoneMaster", default, deserialize_with = "lenient_bool")]
     pub zone_master: Option<bool>,
     /// `front`, `side`, `left`, `right`, and so on.
-    #[serde(rename = "$text")]
+    #[serde(rename = "$text", default)]
     pub position: String,
 }
 
@@ -621,7 +653,7 @@ pub struct Status {
     pub state: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub volume: Option<i32>,
-    #[serde(default, deserialize_with = "lenient")]
+    #[serde(default, deserialize_with = "lenient_finite_f32")]
     pub db: Option<f32>,
     #[serde(default, deserialize_with = "lenient")]
     pub mute: Option<u8>,
@@ -635,7 +667,7 @@ pub struct Status {
     #[serde(default, deserialize_with = "lenient")]
     pub secs: Option<u32>,
     /// Track length in seconds. Fractional on some services.
-    #[serde(default, deserialize_with = "lenient")]
+    #[serde(default, deserialize_with = "lenient_finite_f64")]
     pub totlen: Option<f64>,
     #[serde(rename = "canSeek", default, deserialize_with = "lenient")]
     pub can_seek: Option<u8>,
@@ -817,12 +849,12 @@ impl Status {
     /// interval nudge for `name` (`"skip"` or `"back"`).
     pub fn interval_action(&self, name: &str) -> Option<(&str, u32)> {
         self.actions().iter().find_map(|a| {
-            if a.name != name {
+            if a.name != name || a.hide == Some(1) {
                 return None;
             }
             let url = a.url.as_deref().filter(|u| !u.is_empty())?;
-            let secs = u32::try_from(a.interval?).ok().filter(|&s| s > 0)?;
-            Some((url, secs))
+            let secs = a.interval?.unsigned_abs();
+            (secs > 0).then_some((url, secs))
         })
     }
 
@@ -880,6 +912,13 @@ impl Status {
     /// So a player on HDMI ARC lists `back` without a URL and sets `streamUrl`
     /// to its capture device, and the fallback says no.
     pub fn can(&self, name: &str) -> bool {
+        if self
+            .actions()
+            .iter()
+            .any(|a| a.name == name && a.hide == Some(1))
+        {
+            return false;
+        }
         if self
             .actions()
             .iter()
@@ -1564,5 +1603,39 @@ mod tests {
         assert_eq!(s.autofill, Some(1));
         assert_eq!(s.interval_action("back"), Some(("/Action?back=15", 15)));
         assert_eq!(s.interval_action("skip"), Some(("/Action?skip=30", 30)));
+    }
+
+    #[test]
+    fn fixed_group_slave_display_non_finite_floats_and_hidden_or_negative_intervals() {
+        let slave: SyncStatus = quick_xml::de::from_str(
+            r#"<SyncStatus etag="5" id="192.0.2.11:11000" name="Flex R" model="P100"
+                zone="Living Room" zoneSlave="true" db="NaN" distance="inf"
+                channelMode="right" channelName="Right">
+                <master port="11000">192.0.2.10</master>
+            </SyncStatus>"#,
+        )
+        .unwrap();
+        assert!(!slave.is_fixed_group_master());
+        assert!(slave.is_fixed_group_slave());
+        assert_eq!(slave.display_name(), "Flex R");
+        assert_eq!(slave.db, None);
+        assert_eq!(slave.distance, None);
+
+        let st: Status = quick_xml::de::from_str(
+            r#"<status etag="6">
+                <db>-inf</db>
+                <totlen>NaN</totlen>
+                <actions>
+                    <action name="back" interval="-15" url="/Back?interval=15"/>
+                    <action name="skip" interval="30" hide="1" url="/Skip?interval=30"/>
+                </actions>
+            </status>"#,
+        )
+        .unwrap();
+        assert_eq!(st.db, None);
+        assert_eq!(st.totlen, None);
+        assert_eq!(st.interval_action("back"), Some(("/Back?interval=15", 15)));
+        assert_eq!(st.interval_action("skip"), None);
+        assert!(!st.can("skip"));
     }
 }

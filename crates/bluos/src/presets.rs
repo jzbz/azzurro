@@ -52,7 +52,7 @@ pub struct Preset {
     #[serde(
         rename = "@volume",
         default,
-        deserialize_with = "crate::status::lenient"
+        deserialize_with = "lenient_preset_volume"
     )]
     pub volume: Option<i32>,
     /// Whether the preset enables shuffle when recalled.
@@ -83,6 +83,13 @@ impl Presets {
             _ => preset.url.as_deref().unwrap_or("a preset"),
         }
     }
+}
+
+fn lenient_preset_volume<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(crate::status::lenient::<D, i32>(deserializer)?.filter(|&v| (0..=100).contains(&v)))
 }
 
 #[cfg(test)]
@@ -172,5 +179,20 @@ mod tests {
         assert_eq!(parsed.presets[0].shuffle, Some(true));
         assert_eq!(parsed.presets[1].volume, None);
         assert_eq!(parsed.presets[1].shuffle, Some(false));
+    }
+
+    #[test]
+    fn out_of_range_preset_volume_is_ignored() {
+        let xml = r#"<presets prid="8">
+  <preset id="1" name="Neg" url="TuneIn:s1" volume="-1"/>
+  <preset id="2" name="TooHigh" url="TuneIn:s2" volume="150"/>
+  <preset id="3" name="Zero" url="TuneIn:s3" volume="0"/>
+  <preset id="4" name="Max" url="TuneIn:s4" volume="100"/>
+</presets>"#;
+        let parsed: Presets = quick_xml::de::from_str(xml).expect("parses");
+        assert_eq!(parsed.presets[0].volume, None);
+        assert_eq!(parsed.presets[1].volume, None);
+        assert_eq!(parsed.presets[2].volume, Some(0));
+        assert_eq!(parsed.presets[3].volume, Some(100));
     }
 }

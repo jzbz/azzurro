@@ -108,6 +108,16 @@ pub enum Glyph {
     /// Deezer to whatever the next firmware adds.
     Service,
     Rescan,
+    Grouped,
+    Group,
+    Ungroup,
+    Sounding,
+    Keyboard,
+    Upload,
+    Swap,
+    Grid,
+    List,
+    Check,
 }
 
 /// Whether `source` is something worth showing as it is.
